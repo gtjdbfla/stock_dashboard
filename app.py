@@ -185,8 +185,14 @@ _CACHED = {
     # SOX·DXY 야후 일봉. 통합 신호 탭이 쓴다. 값이 하루 단위라 24시간이면 충분하다.
     'fetch_yahoo_history': dict(ttl=24 * 3600, show_spinner="불러오는 중..."),
 }
+# ai_inputs는 서버 프로세스 안에서 리런 사이에 살아남는 모듈이다. 아래에서 모듈 속성을 캐시본으로 되써 두기 때문에, 리런마다
+# 그 속성(이미 캐시본)을 다시 감싸면 래퍼가 리런 수만큼 쌓인다 — 1,000겹이 되는 순간 inspect.unwrap이 'wrapper loop'
+# ValueError를 내고 **모든 접속의 화면이 안 그려졌다**(2026-11-22 11:20 KST, 컨테이너 시작 3일 만에. 4분마다 전체 스크립트를
+# 돌리는 캐시 예열이 그 시점을 앞당겼다). 그래서 처음 본 원본 함수를 모듈에 보관해 두고 늘 그 원본을 한 번만 감싼다.
+_RAW_FUNCS = ai_inputs.__dict__.setdefault("_STREAMLIT_RAW_FUNCS", {})
 for _fn_name, _fn_kwargs in _CACHED.items():
-    globals()[_fn_name] = st.cache_data(**_fn_kwargs)(getattr(ai_inputs, _fn_name))
+    _raw_fn = _RAW_FUNCS.setdefault(_fn_name, getattr(ai_inputs, _fn_name))
+    globals()[_fn_name] = st.cache_data(**_fn_kwargs)(_raw_fn)
 
 # fetch_adr_quote는 ai_inputs 안에서 _fetch_adr_bars를 부른다 — 모듈 내부 참조라
 # 위에서 씌운 캐시본이 아니라 원본을 탄다. 이 하나만 모듈 네임스페이스에 되써서

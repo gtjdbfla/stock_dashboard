@@ -19,6 +19,7 @@ ORIGIN = os.environ.get("KEEP_WARM_ORIGIN", "http://hynix-dashboard:8501")
 INTERVAL_SEC = int(os.environ.get("KEEP_WARM_INTERVAL_SEC", "240"))   # 가장 긴 잦은 캐시(15분)보다 훨씬 짧게
 IDLE_SEC = 4         # 이만큼 새 메시지가 없으면 스크립트가 끝난 것으로 본다(끝 신호를 해석하지 않으려고)
 MAX_SEC = 90         # 무슨 일이 있어도 이 안에 끊는다
+MIN_OK_BYTES = 300_000   # 이보다 작게 받으면 화면이 안 그려진 것으로 본다(정상 1.2MB, 예외 시 2KB)
 # BackMsg(rerun_script{query_string: ""})를 직렬화한 2바이트. streamlit 프로토콜을 import하지 않으려고 미리 박아뒀다.
 RERUN_SCRIPT = bytes.fromhex("5a00")
 
@@ -51,5 +52,10 @@ def tick(log=print) -> None:
     except Exception as exc:
         # 대시보드가 재시작 중이면 실패하는 게 정상이다. 다음 주기에 다시 한다.
         log(f"[캐시예열] 접속 실패: {type(exc).__name__}: {exc}")
+        return
+    # 정상 화면은 1.2MB쯤 받는다. 스크립트가 예외로 죽으면 오류 한 조각(~2KB)만 오므로 크기로 '깨짐'을 알 수 있다
+    # (2026-11-22 래퍼 쌓임 사고: 사이트가 몇 시간 깨져 있었는데 헬스체크는 계속 200이었다).
+    if got < MIN_OK_BYTES:
+        log(f"[캐시예열] ⚠ 대시보드 응답이 비정상으로 작음 — {got / 1e3:.1f}KB (정상 ~1.2MB). 화면이 깨졌을 수 있음: docker logs hynix-dashboard 확인")
         return
     log(f"[캐시예열] 대시보드 스크립트 1회 실행 — {took:.1f}s, {got / 1e6:.2f}MB")
