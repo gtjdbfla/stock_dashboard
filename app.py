@@ -461,13 +461,16 @@ st.markdown(
        "윤곽선이 깨진다"는 지적을 받았다 — 드롭다운처럼 옅게 낮춰도 남는 문제다.
        칠(채움)만으로 켜짐/꺼짐을 가르면 그 artifact 자체가 사라지고, 세그먼티드
        컨트롤처럼 읽혀 차트와도 조용히 어울린다. §5의 "대비를 낮춰라"와 같은 결. */
-    div[class*="st-key-chart_dram_"] g.updatemenu-button .updatemenu-item-rect {
+    div[class*="st-key-chart_dram_"] g.updatemenu-button .updatemenu-item-rect,
+    div[class*="st-key-chart_overheat_deviation"] g.updatemenu-button .updatemenu-item-rect {
         rx: 6px;
     }
-    div[class*="st-key-chart_dram_"] g.updatemenu-button rect[style*="244, 250, 255"] {
+    div[class*="st-key-chart_dram_"] g.updatemenu-button rect[style*="244, 250, 255"],
+    div[class*="st-key-chart_overheat_deviation"] g.updatemenu-button rect[style*="244, 250, 255"] {
         fill: #2b5c86 !important;
     }
-    div[class*="st-key-chart_dram_"] text.updatemenu-item-text {
+    div[class*="st-key-chart_dram_"] text.updatemenu-item-text,
+    div[class*="st-key-chart_overheat_deviation"] text.updatemenu-item-text {
         fill: #e3e6ea !important;
         fill-opacity: 1 !important;
         font-weight: 400 !important;
@@ -3055,6 +3058,47 @@ def _render_ledger_section(hist_full: pd.DataFrame) -> None:
 
 
 # 안쪽에 또 프래그먼트를 두면 안 된다 — 중첩은 Streamlit이 막는다.
+DEV_LOW, DEV_HIGH = -0.25, 0.30        # 드문 구간 표시선. 멈추는 바닥·천장이 아니다(CONTEXT.md §5, 2026-12-23)
+
+
+def _render_deviation_chart(hist: pd.DataFrame) -> None:
+    """괴리율 전체 이력. 기간 버튼은 브라우저에서 처리한다(서버 왕복 없음)."""
+    dev = hist["종가"] / hist["종가"].rolling(OVERHEAT_DEFAULT_MA_WINDOW).mean() - 1
+    ok = dev.notna()
+    x, y = hist.loc[ok, "날짜"], dev[ok].round(4)
+    fig = go.Figure()
+    for part, color, name in ((y.clip(lower=0), "rgba(214,39,40,0.45)", "80일선 위"),
+                              (y.clip(upper=0), "rgba(74,142,194,0.55)", "80일선 아래")):
+        fig.add_trace(go.Scatter(x=x, y=part, name=name, fill="tozeroy", fillcolor=color, mode="lines",
+                                 line=dict(width=0), hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=x, y=y, name="괴리율", showlegend=False, line=dict(color="#9aa0a6", width=1),
+                             hovertemplate="%{x|%Y-%m-%d}  %{y:+.1%}<extra></extra>"))
+    for v in (DEV_LOW, DEV_HIGH):
+        fig.add_hline(y=v, line_dash="dash", line_color="#9aa0a6", line_width=1,
+                      annotation_text=f"{v:+.0%}", annotation_position="top left" if v > 0 else "bottom left")
+    _style_chart_mobile(fig, title=f"80일선 괴리율 (지금 {y.iloc[-1]:+.1%})", show_legend=False)
+    end = x.iloc[-1] + pd.Timedelta(days=20)
+
+    def view(years: int | None) -> dict:
+        start = x.iloc[0] if years is None else max(x.iloc[0], end - pd.DateOffset(years=years))
+        shown = y[x >= start]
+        pad = 0.06
+        return {"xaxis.range": [start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")],
+                "yaxis.range": [min(float(shown.min()), DEV_LOW) - pad, max(float(shown.max()), DEV_HIGH) + pad]}
+
+    fig.update_layout(margin=dict(t=95), updatemenus=[dict(
+        type="buttons", direction="right", x=0, xanchor="left", y=1.02, yanchor="bottom", showactive=True, active=2,
+        bgcolor="#262730", bordercolor="#4a8ec2", borderwidth=1, font=dict(color="#4a8ec2", size=12), pad=dict(t=0, b=4),
+        buttons=[dict(label=lb, method="relayout", args=[view(n)]) for lb, n in (("1년", 1), ("3년", 3), ("10년", 10), ("전체", None))])])
+    first = view(10)
+    fig.update_xaxes(range=first["xaxis.range"])
+    fig.update_yaxes(range=first["yaxis.range"])
+    fig.update_yaxes(tickformat="+.0%")
+    st.plotly_chart(fig, width="stretch", key="chart_overheat_deviation", config=PLOTLY_CONFIG)
+    st.caption(f"{DEV_LOW:+.0%} 이하는 이 기간의 {(y <= DEV_LOW).mean():.1%}, {DEV_HIGH:+.0%} 이상은 {(y >= DEV_HIGH).mean():.1%}인 드문 구간입니다. "
+               "드물 뿐 거기서 멈추는 바닥·천장은 아닙니다 — 80일선이 움직여 괴리율이 줄기도 합니다.")
+
+
 @st.fragment
 def _render_tab_overheat():
     global overheat_summary
@@ -3100,6 +3144,7 @@ def _render_tab_overheat():
         _render_overheat_cards(sit, cur_dev, own)
         if risk.get("ok"):
             _render_overheat_rules(risk)
+        _render_deviation_chart(hist_full)
         _render_overheat_chart(hist_full, risk.get("p6_hold"))
         st.caption("SK하이닉스 과거 데이터에서 고른 참고 정보입니다. 매매 신호가 아닙니다." if own else
                    "기관 수급과 규칙은 SK하이닉스에서만 확인된 경향이라 이 종목에서는 표시하지 않습니다.")
