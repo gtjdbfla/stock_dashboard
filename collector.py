@@ -24,6 +24,7 @@ import hbm
 import long_history
 import signal_ledger
 import keep_warm
+import hold_history
 import over_market as om
 
 # 로그 한 줄 때문에 수집기가 죽는 일이 없게 한다.
@@ -70,6 +71,7 @@ _jobs = {
     "고정가수집": {"thread": None, "started": None, "limit": int(os.environ.get("COLLECTOR_CONTRACT_STALL_LIMIT_SEC", "3600"))},
     # KIS 페이지를 180장쯤 넘겨 받는 첫 생성이 1~2분 걸린다. 메인 루프에서 돌리면 그동안 시세 기록이 멈춘다.
     "장기이력": {"thread": None, "started": None, "limit": int(os.environ.get("COLLECTOR_LONG_HISTORY_STALL_LIMIT_SEC", "1800"))},
+    "보유율이력": {"thread": None, "started": None, "limit": 1800},
     "신호장부": {"thread": None, "started": None, "limit": int(os.environ.get("COLLECTOR_LEDGER_STALL_LIMIT_SEC", "900"))},
     # 대시보드 스크립트를 한 번 돌리는 데 콜드로 7초쯤 걸린다. 메인 루프(시세 기록)를 붙잡지 않게 별도 스레드로 돌린다.
     "캐시예열": {"thread": None, "started": None, "limit": 300},
@@ -186,6 +188,9 @@ def main() -> None:
         # 10년 이상 장기 이력(KIS). 조기신호·괴리율 백테스트가 읽는다. 첫 생성이 길어 별도 스레드로 돌린다.
         # (종목마다 따로 _tick_async를 부르면 앞 스레드가 아직 살아 있어 뒤 종목이 계속 건너뛰어진다.)
         _tick_async("장기이력", lambda: [long_history.tick(now, t, log=log) for t in (DIGEST_TICKER, "005930")])
+
+        # 외국인 보유율 실제 이력(네이버). 첫 생성은 90여 장이라 별도 스레드로 돌린다.
+        _tick_async("보유율이력", lambda: [hold_history.tick(now, t, log=log) for t in (DIGEST_TICKER, "005930")])
 
         # 낙폭 관리 규칙의 전향 검증 장부(마감 뒤 하루 한 줄, 수정·백필 금지 — signal_ledger 모듈 설명 참고).
         _tick_async("신호장부", lambda: signal_ledger.tick(now, log=log))

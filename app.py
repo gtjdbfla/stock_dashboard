@@ -28,6 +28,7 @@ import disclosure
 import financial_digest
 import fnguide
 import hbm
+import hold_history
 import signal_lab
 import signal_ledger
 import over_market as om
@@ -57,10 +58,7 @@ from ai_inputs import (
     FLOW_BACKTEST_DAYS,
     INVESTOR_COLUMNS,
     NEGATIVE_KEYWORDS,
-    OVERHEAT_DEFAULT_HORIZON,
     OVERHEAT_DEFAULT_MA_WINDOW,
-    OVERHEAT_DEFAULT_THRESHOLD,
-    OVERHEAT_QUANTILES,
     overheat_summary_text,
     POSITIVE_KEYWORDS,
     RALLY_DRAWDOWN_THRESHOLD,
@@ -93,7 +91,8 @@ from ai_inputs import (
     fetch_dram_module_prices,
     fetch_fnguide_page,
     fetch_foreign_desk,
-    fetch_holding_anchor,
+    fetch_foreign_hold_ratio,
+    fetch_listed_shares,
     fetch_futures_foreign_history,
     fetch_futures_foreign_history_live,
     fetch_intraday_price,
@@ -157,8 +156,7 @@ _CACHED = {
     'fetch_fnguide_page': dict(ttl=6 * 3600, show_spinner="재무 데이터를 가져오는 중..."),
     'fetch_foreign_desk': dict(ttl=20, show_spinner=False),
     'fetch_foreign_hold_ratio': dict(ttl=600, show_spinner=False),
-    # 외국인 보유율 장기 복원의 기준점(KIS 2회 호출). 하루에 몇 번 안 바뀌는 값이라 10분이면 넉넉하다.
-    'fetch_holding_anchor': dict(ttl=600, show_spinner=False),
+    'fetch_listed_shares': dict(ttl=6 * 3600, show_spinner=False),
     # 코스피200 선물 외국인 이력. 티커와 무관한 시장 전체 지표라 하루 한 번이면 충분하다.
     'fetch_futures_foreign_history': dict(ttl=24 * 3600, show_spinner="불러오는 중..."),
     'fetch_intraday_price': dict(ttl=10, show_spinner="불러오는 중..."),
@@ -1509,7 +1507,7 @@ def render_current_price():
             vol_txt = f" · 거래량 {over_volume}" if over_volume is not None else ""
             st.caption(f"{session_label} {status_label} 시각: {over_at}{vol_txt}")
         try:
-            ma_window = int(st.session_state.get("overheat_ma_window", OVERHEAT_DEFAULT_MA_WINDOW))
+            ma_window = OVERHEAT_DEFAULT_MA_WINDOW
             deviation, percentile = _live_deviation(close_price, ma_window)
             if deviation is not None:
                 # 이 영역은 5초마다 다시 그려져서 팝오버를 열어둬도 곧 닫히므로, 설명은
@@ -2152,7 +2150,7 @@ def _prefetch_slow_caches(ticker: str) -> None:
     if "수급 현황" in shown:
         lookback = st.session_state.get("lookback_days_slider", DEFAULT_LOOKBACK_DAYS)   # 탭이 읽는 것과 같은 값
         jobs += [lambda: fetch_investor_netbuy(ticker, lookback), lambda: fetch_daily_ohlcv(ticker, lookback),
-                 lambda: fetch_holding_anchor(ticker)]
+                 lambda: fetch_listed_shares(ticker), lambda: fetch_foreign_hold_ratio(ticker)]
     if any(lbl.startswith("DRAM") for lbl in shown):
         jobs += [fetch_dram_module_prices, fetch_dram_chip_prices]
     if "가격 과열도" in shown:
@@ -2706,35 +2704,33 @@ community_summary = "커뮤니티 심리 데이터를 가져오지 못함"
 # 안쪽에 또 프래그먼트를 두면 안 된다 — 중첩은 Streamlit이 막는다.
 @st.fragment
 def _render_holding_ratio_section() -> None:
-    """투자자별 보유 비율(추정). 외국인은 보유율을 21년치로 복원하고, 기관·개인은 순매수 누적이 상장주식수의
-    몇 %p인지(변화)만 보인다. 2026-11-09 검증에서 이 값은 저평가·고평가를 예측하지 못했으므로 참고용이다."""
+    """외국인 보유율(실제 값, hold_history)과 투자자별 순매수가 주식수에서 차지하는 몫. 저평가 판별력은 없어 참고용이다."""
+    ratio = hold_history.load(TICKER)
+    if ratio is None:
+        return
+    try:
+        recent = fetch_foreign_hold_ratio(TICKER)          # 파일은 3시간마다 갱신된다. 최근 며칠은 바로 받아 덧씌운다
+        fresh = pd.Series(recent["외국인보유율"].to_numpy(dtype=float), index=pd.to_datetime(recent["날짜"]))
+        ratio = pd.concat([ratio, fresh])
+        ratio = ratio[~ratio.index.duplicated(keep="last")].sort_index()
+    except Exception:
+        pass
+    ratio = ratio[ratio.index >= signal_lab.SHARES_STABLE_FROM]
     try:
         hist = fetch_long_history_live(TICKER, years=25)
-        anchor = fetch_holding_anchor(TICKER)
-    except Exception:
-        return
-    if hist is None or len(hist) < 700 or not anchor:
-        return
-    try:
-        ratio = signal_lab.reconstruct_foreign_holding(
-            hist, anchor["shares"], anchor["ratio_by_date"], anchor.get("scale", 1.0))
-        ratio = ratio[ratio.index >= signal_lab.HOLDING_SHARES_RELIABLE_FROM]
-        if len(ratio) < 500:
-            return
-        chg = signal_lab.net_buy_share_change(hist, anchor["shares"])
+        shares = fetch_listed_shares(TICKER)
+        chg = signal_lab.net_buy_share_change(hist, shares) if shares else None
     except Exception:
         return
 
     st.divider()
     _subheader_with_help(
-        "투자자별 보유 비율(추정) — 참고용",
-        "**외국인**: 일별 보유율은 최근 30~60일만 공개돼서, 지금의 보유율을 기준점으로 21년치 일별 외국인 순매수를 더하고 빼 "
-        "거꾸로 복원했습니다(최근 16거래일 KIS 실제 값과 0.1%p 이내). 2013년 이전은 상장주식수 변화가 커서 뺐습니다. "
-        "상장주식수가 줄거나 느는 날(소각·증자)에는 보유율이 하루에 계단처럼 움직입니다(2026-11-17: 47.95% → 49.39%, 거래 때문이 아니라 분모가 바뀐 것). "
-        "이 창(최근 30일) 밖의 옛 주식수 변경은 반영하지 못합니다.\n\n"
-        "**기관·개인**: 일별 보유 비율은 공개되지 않습니다. 순매수 누적이 상장주식수의 몇 %p인지(= 보유 비율의 *변화*)만 알 수 있고 "
-        "*수준*은 모릅니다. 개인·기관·외국인 외에 법인·국가 등이 있어 세 값의 합은 0이 아닙니다.\n\n"
-        "**한계**: 이 수치로 저평가·고평가를 판단할 수는 없었습니다(아래 '검증 결과').",
+        "외국인 보유율 — 참고용",
+        "거래소가 집계한 **실제 보유율**입니다(네이버). 상장주식수가 바뀌는 날(소각·증자)에는 거래가 없어도 계단처럼 움직입니다"
+        "(SK하이닉스 2026-11-17: 47.85% → 49.39%).\n\n"
+        "**기관·개인**은 일별 보유 비율이 공개되지 않아, 순매수 누적이 현재 상장주식수의 몇 %p인지만 보여줍니다. "
+        "신주·ADR 발행이나 소각처럼 장내 매매가 아닌 변화는 순매수에 안 잡혀, 외국인도 이 값과 실제 보유율 변화가 다릅니다.\n\n"
+        "**2026-12-23 정정**: 그 전에는 보유율을 순매수로 역산해 그려서 2013~2025년이 실제보다 평균 약 4%p 높았습니다. 지금은 실제 값입니다.",
         key="holding",
     )
     cur, last_day = float(ratio.iloc[-1]), ratio.index[-1]
@@ -2758,29 +2754,21 @@ def _render_holding_ratio_section() -> None:
                              hovertemplate="%{x|%Y-%m-%d}  %{y:.2f}%<extra>보유율</extra>"), secondary_y=False)
     fig.add_trace(go.Scatter(x=price.index, y=price.values, name="종가", line=dict(color="#d62728", width=1),
                              opacity=0.55, hovertemplate="%{x|%Y-%m-%d}  %{y:,.0f}원<extra>종가</extra>"), secondary_y=True)
-    _style_chart_mobile(fig, title="외국인 보유율(복원) vs 종가")
+    _style_chart_mobile(fig, title="외국인 보유율 vs 종가")
     fig.update_yaxes(title_text="보유율(%)", ticksuffix="%", secondary_y=False)
     fig.update_yaxes(title_text="종가(원)", type="log", secondary_y=True)
     st.plotly_chart(fig, width="stretch", key="chart_foreign_hold", config=PLOTLY_CONFIG)
 
-    show = pd.DataFrame({"투자자": chg["투자자"]})
-    for w in (60, 250):
-        show[f"최근 {w}일 순매수(주식수 대비)"] = chg[f"{w}일 변화(%p)"].map(lambda v: f"{v:+.2f}%p" if pd.notna(v) else "-")
-    show["250일 기준 위치(2013년~)"] = chg["250일 백분위"].map(lambda v: f"{v * 100:.0f}백분위" if pd.notna(v) else "-")
-    st.dataframe(show, hide_index=True, width="stretch")
-    st.caption("순매수 누적을 상장주식수로 나눈 값입니다. 양수 = 그 기간에 그만큼 더 들고 갔다는 뜻(추정).")
+    if chg is not None:
+        show = pd.DataFrame({"투자자": chg["투자자"]})
+        for w in (60, 250):
+            show[f"최근 {w}일 순매수(주식수 대비)"] = chg[f"{w}일 변화(%p)"].map(lambda v: f"{v:+.2f}%p" if pd.notna(v) else "-")
+        show["250일 기준 위치(2013년~)"] = chg["250일 백분위"].map(lambda v: f"{v * 100:.0f}백분위" if pd.notna(v) else "-")
+        st.dataframe(show, hide_index=True, width="stretch")
 
-    with st.expander("검증 결과 — 이 수치로 저평가를 알 수 있나? (SK하이닉스, 2026-11-09)"):
-        st.markdown(
-            "**아니요.** 결과를 보기 전에 정한 방식으로 검증했습니다.\n\n"
-            "- 외국인 보유율 수준, 외국인·기관·개인의 60/250일 순매수 비중 등 7개 지표 × 이후 60·120·250일 수익을 21년 이력으로 "
-            "검증했으나 전체 기준 **p=0.21**로 통과하지 못했습니다(개별 최고 p=0.025도 전체로 보정하면 우연 수준).\n"
-            "- 국내 대형주 22종목에 같은 지표를 적용하면 평균 상관이 0 근처이고, 하이닉스와 부호가 같은 비율은 41~59%(동전 던지기 수준)였습니다.\n"
-            "- 외국인이 많이 사면 오른다는 가설과 **반대 방향**(통계적으로는 우연)이었습니다.\n"
-            "- 지금 값은 \"외국인이 평소보다 적게 들고 있고 최근 많이 팔았다\"는 **현황**일 뿐, 쌀 때인지 비쌀 때인지는 알려주지 않습니다.\n"
-            "- 싼지 여부는 이익 전망에 달려 있습니다. **재무 데이터** 탭의 선행 PER·PBR을 보되, 컨센서스 이익 한 숫자에 좌우되고 "
-            "사이클 정점의 낮은 PER는 함정일 수 있습니다."
-        )
+    if TICKER == DEFAULT_TICKER:
+        st.caption("보유율로 저평가를 알 수 있나? **아니요.** 보유율 수준과 투자자별 순매수 7개 지표를 이후 60·120·250일 수익과 "
+                   "비교했지만 우연과 구별되지 않았습니다(2026-12-23 실제 값으로 재검증, 전체 p=0.65).")
 
 
 def _render_tab_supply():
@@ -2898,53 +2886,13 @@ def _render_tab_supply():
 # 이 탭만 다시 그린다. 예전에는 전부 모듈 수준이라 위젯 하나에 스크립트 전체가 다시
 # 돌았고, 보이는 탭 8개가 통째로 재렌더됐다(실측: DRAM 표시 품목 전환에 13.7초).
 @st.cache_data(ttl=900, show_spinner=False)
-def _cached_overheat_results(hist: pd.DataFrame, ma: int, horizon: int, thr: float, pit: bool) -> tuple[dict, dict]:
-    """순열검정이라 8번 합쳐 1초쯤 걸린다. 같은 이력·조건이면 15분간 재사용한다."""
-    high = {q: signal_lab.run_overheat_pit(hist, "종가", ma, horizon, quantile=q, drawdown_threshold=thr, side="high",
-                                           point_in_time=pit) for q in OVERHEAT_QUANTILES}
-    low = {q: signal_lab.run_overheat_pit(hist, "종가", ma, horizon, quantile=q, drawdown_threshold=thr, side="low",
-                                          point_in_time=pit) for q in OVERHEAT_QUANTILES}
-    return high, low
+def _cached_overheat_summary(hist: pd.DataFrame, ticker: str) -> str:
+    return overheat_summary_text(hist, ticker=ticker)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def _cached_dev_robustness(hist: pd.DataFrame, ma: int, horizon: int, thr: float) -> pd.DataFrame:
-    return signal_lab.deviation_robustness(hist, ma_window=ma, horizon=horizon, thr=thr)
-
-
-@st.cache_data(ttl=900, show_spinner=False)
-def _cached_overheat_summary(hist: pd.DataFrame, ma: int, horizon: int, thr: float, ticker: str) -> str:
-    return overheat_summary_text(hist, ma, horizon, thr, ticker=ticker)
-
-
-@st.cache_data(ttl=900, show_spinner=False)
-def _cached_situation(hist: pd.DataFrame, ma: int, horizon: int, thr: float) -> dict:
-    """지표 7개의 점-시점 백분위와 정확 순열검정. 5천 행이면 1초쯤 걸려 15분간 재사용한다."""
-    return signal_lab.situation_report(hist, ma_window=ma, horizon=horizon, thr=thr)
-
-
-def _fmt_indicator_value(key: str, v) -> str:
-    if v is None:
-        return "N/A"
-    if key in ("retail", "inst", "frgn"):
-        return f"거래량의 {v:+.1%}"
-    if key == "inst_slope":
-        return f"거래량의 {v:+.2%}/일"
-    if key == "dev":
-        return f"{v:+.1%}"
-    if key == "vol":
-        return f"일 {v:.1%}"
-    return f"{v:.2f}"
-
-
-def _pct_pos_text(pct) -> str:
-    return "N/A" if pct is None else f"과거 분포 {pct * 100:.0f}백분위"
-
-
-def _rho_text(rho, p) -> str:
-    if rho is None:
-        return "N/A"
-    return f"{rho:+.2f} (p{_pv_text(p) if _pv_text(p).startswith('<') else '=' + _pv_text(p)})"
+def _cached_situation(hist: pd.DataFrame, ma: int) -> dict:
+    return signal_lab.situation_report(hist, ma_window=ma)
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
@@ -2955,101 +2903,12 @@ def _cached_us_daily(symbol: str) -> pd.DataFrame:
 @st.cache_data(ttl=900, show_spinner=False)
 def _cached_risk_report(hist: pd.DataFrame, sox: pd.DataFrame) -> dict:
     rep = signal_lab.risk_rules_report(hist, sox)
-    rep.pop("weights", None)               # 캐시에 큰 배열을 들고 있지 않는다
+    if rep.get("ok"):                      # 캐시에는 차트에 쓰는 P6 보유 구간만 남긴다
+        rep["p6_hold"] = pd.Series(rep.pop("weights")["P6"], index=pd.to_datetime(rep.pop("dates")))
     return rep
 
 
-def _render_overheat_situation(hist_full: pd.DataFrame, ma_window: int, horizon: int, thr: float) -> dict | None:
-    """'지금 상황': 상승 확률(기관 수급)·변동성(위험 크기)·괴리율. 하락 확률 지표는 매도 근거로 약해 상세 expander로 내렸다."""
-    # '분석 기간'은 탭 맨 위 조작 줄(_render_tab_overheat)에서 고른다. 괴리율 구간 분석도 같은 값을 따른다.
-    years_opt = st.session_state.get("overheat_situation_period", "최근 10년")
-    hist_c =signal_lab.drop_incomplete_last_row(hist_full)
-    if years_opt.startswith("최근"):
-        hist_c = hist_c.tail(2520)
-    rep = _cached_situation(hist_c.reset_index(drop=True), ma_window, horizon, thr)
-    if not rep.get("ok"):
-        st.warning("지표를 계산할 이력이 부족합니다.")
-        return None
-    base = rep["base"]
-    st.markdown(f"#### 지금 상황 — {rep['asof']:%Y-%m-%d} 확정 종가·수급 기준")
-    hu = rep.get("headline_up")
-    vol_ind = next((d for d in rep["indicators"] if d["key"] == "vol"), None)
-    c1, c2, c3 = st.columns(3)
-    if hu:
-        lo, hi = hu["ci"] if hu["ci"] else (None, None)
-        c1.metric(f"{horizon}거래일 내 +{thr:.0%} 상승 확률", f"{hu['rate']:.1%}",
-                  delta=f"평균 {base['up']:.1%} 대비 {hu['rate'] - base['up']:+.1%}p", delta_color="normal",
-                  help=f"근거: 기관이 20일간 {hu['state']}일 때의 실제 비율입니다(표본 {hu['n']:,}일, 95% 구간 {lo:.0%}~{hi:.0%}). "
-                       f"같은 상태에서 하락 확률은 {hu['dn_rate']:.1%}였습니다. 신호 다음 날 매수 시 이후 10일 평균 수익은 +2.7%로 전체 평균(+1.2%)보다 높았습니다.")
-    if vol_ind and vol_ind["bucket"]:
-        row = vol_ind["table"][vol_ind["table"]["분위"] == vol_ind["bucket"]].iloc[0]
-        c2.metric("변동성 (20일) 위치", f"{vol_ind['bucket']}/5분위",
-                  help=f"일간 수익률 20일 표준편차 {vol_ind['raw']:.1%}. 이 위치에서 {horizon}거래일 내 -{thr:.0%} 하락 {row['하락']:.0%} / "
-                       f"+{thr:.0%} 상승 {row['상승']:.0%}입니다. **방향이 아니라 움직임의 크기**를 알려줍니다(둘 다 커짐). 비중 조절 참고용입니다.")
-        c2.caption(f"하락 {row['하락']:.0%} · 상승 {row['상승']:.0%} (방향 없음)")
-    cur_dev = hist_full["종가"].iloc[-1] / hist_full["종가"].rolling(ma_window).mean().iloc[-1] - 1
-    c3.metric(f"현재 괴리율 ({ma_window}일선, 장중 포함)", f"{cur_dev:+.1%}",
-              help="마지막 종가(장중이면 현재가) 기준입니다. 괴리율 구간별 하락 확률은 아래 '이동평균 괴리율 구간 분석'에서 봅니다.")
-    st.caption(
-        "하락 확률 카드는 뺐습니다: 수급 과열 점수가 높은 날 팔아도 이후 10일 평균 수익이 +0.6%(전체 +1.3%)로 안 떨어졌고 "
-        "차이도 유의하지 않았습니다(p=0.19). 상승 확률은 확률이 평균보다 몇 %p 높은 수준이라 확정적 신호가 아닙니다."
-    )
-
-    with st.expander("지표별 경향성 상세 (참고 — 하락 확률 지표는 매도 근거로 약함)"):
-        rows = []
-        for d in rep["indicators"]:
-            tbl = d["table"]
-            cur = tbl[tbl["분위"] == d["bucket"]].iloc[0] if d["bucket"] else None
-            note = "" if d["directional"] else "방향 없음 — 하락·상승 둘 다 커짐"
-            if d["key"] == "dev":
-                note = "최근 10년은 정비례, 21년으로 늘리면 U자형"
-            if d["key"] == "flow_heat":
-                note = "하락과 경향은 뚜렷하나 매도 성과는 미미(위 설명)"
-            rows.append({
-                "지표": d["name"],
-                "현재 값": _fmt_indicator_value(d["key"], d["raw"]),
-                "현재 위치": f"{d['bucket']}/5분위" if d["bucket"] else "N/A",
-                "이 위치의 하락 확률": f"{cur['하락']:.0%}" if cur is not None else "N/A",
-                "이 위치의 상승 확률": f"{cur['상승']:.0%}" if cur is not None else "N/A",
-                "하락 경향 (순위상관, p)": _rho_text(d["rho_dn"], d["p_dn"]),
-                "상승 경향 (순위상관, p)": _rho_text(d["rho_up"], d["p_up"]),
-                "비고": note,
-            })
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
-        st.caption("순위상관 + = 지표가 클수록 확률 증가. p는 신호 군집을 보존한 정확 순열검정(양측).")
-
-        names = [d["name"] for d in rep["indicators"]]
-        default_ix = names.index("기관 20일 순매수 기울기") if "기관 20일 순매수 기울기" in names else 0
-        pick = st.selectbox("5분위별 확률 보기", names, index=default_ix, key="overheat_indicator_pick")
-        d = next(x for x in rep["indicators"] if x["name"] == pick)
-        t = d["table"]
-        st.caption(d["desc"] + " · 분위는 각 날짜 이전의 분포로만 정했습니다(1=가장 낮음, 5=가장 높음).")
-        fig = go.Figure()
-        xs = [f"{q}분위" for q in t["분위"]]
-        fig.add_trace(go.Bar(x=xs, y=t["하락"], name=f"-{thr:.0%} 하락", marker_color="#d62728",
-                             customdata=t["표본"], hovertemplate="%{x}<br>하락 확률 %{y:.1%}<br>표본 %{customdata:,}일<extra></extra>"))
-        fig.add_trace(go.Bar(x=xs, y=t["상승"], name=f"+{thr:.0%} 상승", marker_color="#2ca02c",
-                             customdata=t["표본"], hovertemplate="%{x}<br>상승 확률 %{y:.1%}<br>표본 %{customdata:,}일<extra></extra>"))
-        fig.add_hline(y=base["dn"], line_dash="dot", line_color="#d62728", opacity=0.6, annotation_text="평균 하락", annotation_position="top left")
-        fig.add_hline(y=base["up"], line_dash="dot", line_color="#2ca02c", opacity=0.6, annotation_text="평균 상승", annotation_position="bottom left")
-        fig.update_layout(barmode="group")
-        fig.update_yaxes(title_text=f"{horizon}거래일 내 확률", tickformat=".0%")
-        if d["bucket"]:
-            fig.add_vrect(x0=d["bucket"] - 1.5, x1=d["bucket"] - 0.5, fillcolor="gray", opacity=0.12, line_width=0,
-                          annotation_text="현재", annotation_position="top")
-        _style_chart_mobile(fig, title=f"{pick} 5분위별 이후 {horizon}거래일 하락·상승 확률")
-        st.plotly_chart(fig, width="stretch", key="chart_overheat_indicator", config=PLOTLY_CONFIG)
-
-        g = rep["grid"]
-        labels_dev = ["괴리율 낮음(~33%)", "괴리율 중간", "괴리율 높음(67%~)"]
-        labels_flow = ["수급 냉각", "수급 중립", "수급 과열"]
-        grid_df = pd.DataFrame(
-            [[("N/A" if np.isnan(g["rate"][i, j]) else f"{g['rate'][i, j]:.0%}  (n={g['n'][i, j]:,})")
-              + (" ◀ 현재" if g["current"] == (i, j) else "") for j in range(3)] for i in range(3)],
-            index=labels_dev, columns=labels_flow)
-        st.markdown(f"**괴리율 × 수급 과열 — {horizon}거래일 내 -{thr:.0%} 하락 확률**")
-        st.dataframe(grid_df, width="stretch")
-    return rep
+OVERHEAT_RULES_SHOWN = ("C2", "P6")        # R3는 C2와 겹치고 R2는 보유와 차이가 없어 화면에서 뺐다(장부 기록은 계속)
 
 
 def _rule_state_text(w) -> str:
@@ -3058,57 +2917,55 @@ def _rule_state_text(w) -> str:
     return "보유" if w >= 0.999 else ("현금" if w <= 0.001 else f"비중 {w:.0%}")
 
 
-def _render_risk_rules_section(hist_full: pd.DataFrame) -> None:
-    """낙폭 관리 규칙 4개의 현재 상태와 과거 성적. SK하이닉스에서만 보여준다(다른 종목에서 재현되지 않았다)."""
-    _subheader_with_help(
-        "낙폭 관리 규칙 (SK하이닉스 한정 · 참고)",
-        "2026-10-16에 후보 32개(가격 추세·수급·외국인 보유율·코스피·SOX·마이크론·환율·변동성·조합)를 사전에 정한 기준으로 평가해 "
-        "SK하이닉스에서 통과한 규칙 4개입니다. 기준: ① 켜진 날 다음 20일 수익이 꺼진 날보다 높고 p<0.05 ② 켜졌을 때만 보유한 샤프가 "
-        "21년·10년 모두 단순 보유보다 높음 ③ 4개 하위기간 중 3개 이상에서 승. 체결은 신호 다음 날 종가, 편도 비용 0.15%.\n\n"
-        "**중요한 한계**: 같은 규칙을 삼성전자에 옮기면 4개 모두 단순 보유보다 못했고, 국내 대형주 26종목에서는 샤프가 좋아진 종목이 "
-        "12~27%뿐이었으며 마이크론에서도 효과가 없었습니다. 하이닉스는 이 탐색이 시작된 종목이라 선택 편향이 있습니다. "
-        "최대 낙폭이 줄어든 것은 시장에 덜 들어가 있었기 때문이기도 합니다. **수익을 늘리는 신호가 아니라 낙폭을 줄이는 위험 관리 참고**이고, "
-        "아래 '전향 검증 장부'에서 앞으로의 실제 결과를 기록해 판정합니다.",
-        key="risk_rules",
-    )
-    if TICKER != DEFAULT_TICKER:
-        st.caption("이 규칙은 SK하이닉스에서만 골랐고 다른 종목에서는 재현되지 않아 SK하이닉스에서만 표시합니다.")
-        return
-    try:
-        sox = _cached_us_daily("%5ESOX")
-    except Exception as exc:
-        sox = None
-        st.caption(f":orange[SOX 시세를 받지 못해 C2 규칙은 건너뜁니다 ({type(exc).__name__}).]")
-    rep = _cached_risk_report(signal_lab.drop_incomplete_last_row(hist_full).reset_index(drop=True),
-                              sox if sox is not None else pd.DataFrame(columns=["날짜", "close"]))
-    if not rep.get("ok"):
-        st.caption("규칙을 계산할 이력이 부족합니다.")
-        return
-    bh_a, bh_t = rep["bh_all"], rep["bh_ten"]
+def _render_overheat_cards(sit: dict, cur_dev: float, own: bool) -> None:
+    hz, thr, base = sit["horizon"], sit["thr"], sit["base"]
+    inst, vol = sit.get("inst"), sit.get("vol")
+    c1, c2, c3 = st.columns(3)
+    if inst and own:
+        lo, hi = inst["ci"]
+        c1.metric(f"기관 {inst['state']} → {hz}일 내 +{thr:.0%} 확률", f"{inst['up']:.0%}",
+                  delta=f"평균 {base['up']:.0%} 대비 {(inst['up'] - base['up']) * 100:+.0f}%p",
+                  help=f"기관이 20일간 {inst['state']}였던 최근 10년의 {inst['n']:,}일에서 실제로 오른 비율입니다(95% 구간 {lo:.0%}~{hi:.0%}). "
+                       f"같은 날들의 -{thr:.0%} 하락 비율은 {inst['dn']:.0%}입니다. 21년 전체로는 기준을 통과하지 못했고 다른 종목에서는 "
+                       "재현되지 않아, 최근 10년의 SK하이닉스에 한정된 경향입니다.")
+    if vol:
+        c2.metric(f"변동성 {vol['bucket']}/5단계 → {hz}일 내 ±{thr:.0%} 확률", f"{vol['big']:.0%}",
+                  delta=f"평균 {base['big']:.0%} 대비 {(vol['big'] - base['big']) * 100:+.0f}%p", delta_color="off",
+                  help=f"최근 20일 일간 변동성은 {vol['raw']:.1%}입니다. **방향이 아니라 움직임의 크기**입니다"
+                       f"(이 단계에서 하락 {vol['dn']:.0%} · 상승 {vol['up']:.0%}). 다른 대형주 22종목에서도 모두 같은 방향이었습니다.")
+    c3.metric(f"{OVERHEAT_DEFAULT_MA_WINDOW}일선 괴리율", f"{cur_dev:+.1%}",
+              help="마지막 종가(장중이면 현재가)가 80일 평균에서 떨어진 정도입니다. 가격 위치만 보여줍니다 — 괴리율이 높거나 낮다고 "
+                   "이후 하락 확률이 달라지지는 않았습니다(그날까지의 분포로 본 상위 10%: 하락 22%, 평소 18~19%).")
+
+
+def _render_overheat_rules(risk: dict) -> None:
     rows = []
-    for r in rep["rules"]:
-        a, t = r["all"], r["ten"]
-        rows.append({
-            "규칙": f"{r['key']} {r['name']}",
-            f"지금 상태 ({rep['asof']:%m-%d} 종가)": _rule_state_text(r["weight_now"]),
-            "샤프 21년": f"{a['sharpe']:.2f}" if a else "N/A",
-            "샤프 10년": f"{t['sharpe']:.2f}" if t else "N/A",
-            "최대낙폭 21년": f"{a['mdd']:.0%}" if a else "N/A",
-            "최대낙폭 10년": f"{t['mdd']:.0%}" if t else "N/A",
-            "시장 노출(21년)": f"{a['exposure']:.0%}" if a else "N/A",
-            "규칙 설명": r["desc"],
-        })
-    rows.append({
-        "규칙": "단순 보유 (비교 기준)", f"지금 상태 ({rep['asof']:%m-%d} 종가)": "보유",
-        "샤프 21년": f"{bh_a['sharpe']:.2f}", "샤프 10년": f"{bh_t['sharpe']:.2f}",
-        "최대낙폭 21년": f"{bh_a['mdd']:.0%}", "최대낙폭 10년": f"{bh_t['mdd']:.0%}", "시장 노출(21년)": "100%", "규칙 설명": "",
-    })
+    for r in risk["rules"]:
+        if r["key"] in OVERHEAT_RULES_SHOWN:
+            a, t = r["all"], r["ten"]
+            rows.append({"규칙": f"{r['key']} {r['name']}", "지금": _rule_state_text(r["weight_now"]),
+                         "샤프 21년": f"{a['sharpe']:.2f}" if a else "N/A", "샤프 10년": f"{t['sharpe']:.2f}" if t else "N/A",
+                         "최대 낙폭 21년": f"{a['mdd']:.0%}" if a else "N/A"})
+    a, t = risk["bh_all"], risk["bh_ten"]
+    rows.append({"규칙": "단순 보유 (비교)", "지금": "보유", "샤프 21년": f"{a['sharpe']:.2f}",
+                 "샤프 10년": f"{t['sharpe']:.2f}", "최대 낙폭 21년": f"{a['mdd']:.0%}"})
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
-    states = [r["weight_now"] for r in rep["rules"] if r["weight_now"] is not None]
-    if states and (max(states) >= 0.999) and (min(states) <= 0.001):
-        st.info("규칙들이 서로 다른 상태를 가리킵니다(예: 기관 수급·SOX는 보유, 80일선 밴드는 현금). 규칙마다 보는 것이 달라서 생기는 일이며, "
-                "어느 쪽이 맞는지는 아래 전향 검증 장부로 앞으로 확인합니다.")
-    st.caption("샤프·최대낙폭은 위 가정(다음 날 종가 체결, 편도 0.15%)의 과거 결과이며 미래를 보장하지 않습니다.")
+
+
+def _render_overheat_chart(hist: pd.DataFrame, p6_hold: pd.Series | None) -> None:
+    ma = hist["종가"].rolling(OVERHEAT_DEFAULT_MA_WINDOW).mean()
+    d = hist.assign(MA=ma).tail(3 * signal_lab.TRADING_DAYS)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=d["날짜"], y=d["종가"], name="종가", line=dict(color="#d62728", width=1.5)))
+    fig.add_trace(go.Scatter(x=d["날짜"], y=d["MA"], name="80일선", line=dict(color="#1f77b4", dash="dot")))
+    if p6_hold is not None:
+        on = p6_hold[p6_hold.index >= d["날짜"].iloc[0]] > 0
+        for _, run in on.groupby((on != on.shift()).cumsum()):
+            if run.iloc[0]:
+                fig.add_vrect(x0=run.index[0], x1=run.index[-1], fillcolor="#2ca02c", opacity=0.12, line_width=0)
+    _style_chart_mobile(fig, title="종가와 80일선 (최근 3년" + (", 초록 = P6 보유)" if p6_hold is not None else ")"))
+    fig.update_yaxes(title_text="종가(원)", type="log")
+    st.plotly_chart(fig, width="stretch", key="chart_overheat", config=PLOTLY_CONFIG)
 
 
 def _render_ledger_deviation(led: pd.DataFrame, hist_full: pd.DataFrame) -> None:
@@ -3157,7 +3014,7 @@ def _render_ledger_section(hist_full: pd.DataFrame) -> None:
         "한 줄씩 기록**하고 있습니다. 한 번 기록한 줄은 고치지 않고 과거를 채워 넣지도 않습니다. 성적은 기록된 비중을 다음 날 종가에 "
         "체결했다고 가정(편도 0.15%)해 단순 보유와 비교합니다. 규칙은 바꾸지 않습니다(바꾸려면 새 장부로 시작). "
         f"**기록이 {signal_ledger.MIN_DAYS_TO_JUDGE}거래일(약 6개월) 쌓이기 전에는 판단을 보류**합니다.\n\n"
-        "**괴리율 표**: 위 괴리율 구간 분석의 정비례(괴리율이 클수록 하락 확률 증가)는 과거 10년에서만 성립했고 독립 사건이 9~15번뿐이라, "
+        "**괴리율 표**: 괴리율이 클수록 하락 확률이 늘어나는 모양은 과거 10년에서만 보였고 독립 사건이 9~15번뿐이라, "
         "장부에 기록되는 괴리율로 앞으로도 이어지는지 따로 셉니다. 구간과 기준은 고정입니다.",
         key="ledger",
     )
@@ -3191,326 +3048,68 @@ def _render_ledger_section(hist_full: pd.DataFrame) -> None:
     else:
         st.caption("성적은 기록이 5일 이상 쌓이면 계산합니다.")
     _render_ledger_deviation(led, hist_full)
-    with st.expander("최근 기록 보기"):
-        show = led.tail(20).copy()
-        show["날짜"] = show["날짜"].dt.strftime("%Y-%m-%d")
-        st.dataframe(show.iloc[::-1], hide_index=True, width="stretch")
+    st.markdown("**최근 기록**")
+    show = led.tail(20).copy()
+    show["날짜"] = show["날짜"].dt.strftime("%Y-%m-%d")
+    st.dataframe(show.iloc[::-1], hide_index=True, width="stretch")
 
 
 # 안쪽에 또 프래그먼트를 두면 안 된다 — 중첩은 Streamlit이 막는다.
 @st.fragment
 def _render_tab_overheat():
     global overheat_summary
-
-    # 분위 구간은 ai_inputs에서 가져온다. 화면과 AI 재료가 같은 구간을 봐야
-    # 탭에 적힌 확률과 분석에 인용된 확률이 어긋나지 않는다.
     overheat_summary = "가격 과열도 백테스트 미실행"
 
     _subheader_with_help(
-        "가격 과열도 — 지금 상황과 낙폭 관리",
-        "**지금 상황**에서는 기관 수급으로 본 상승 확률, 변동성 위치(움직임의 크기), 괴리율을 보여줍니다. 확률은 같은 상태였던 과거 날짜들에서 "
-        "이후 하락·상승이 실제로 얼마나 있었는지의 비율입니다.\n\n"
-        "**무엇이 남았나**(SK하이닉스 21년·10년 검증): 기관이 20일간 사 모으는 중이면 상승 확률이 높았고 신호 다음 날 매수한 수익도 "
-        "전체 평균보다 높았습니다. 반면 **하락 확률 쪽은 매도 근거로 약했습니다** — 개인 매수 과열·수급 과열 점수가 높은 날 팔아도 이후 평균 수익이 "
-        "마이너스로 돌아서지 않았습니다(p=0.19). **이동평균 괴리율**은 '괴리율 구간' 탭에서 따로 다룹니다. "
-        "외국인 보유율(수준·변화)은 검증했지만 예측력이 약해 뺐습니다.\n\n"
-        "**점-시점 분위**: 각 날짜의 위치는 그날 이전 분포만으로 정합니다(전체 분포를 쓰면 미래 정보가 섞여 효과가 부풀려집니다). "
-        "p값은 신호 군집을 보존한 정확 순열검정이며, 연속한 날짜를 독립 표본으로 세는 z검정은 p를 크게 과소평가해 쓰지 않습니다.\n\n"
-        "**한계**: 한 종목에 독립 사건이 수십 건이라 예측력은 확률이 몇 %p 움직이는 수준입니다. 개별 시점의 정답이 아니고 "
-        "매매 신호가 아닙니다.",
+        "가격 과열도 — 지금 상황",
+        "2026-12-23에 이 탭의 모든 항목을 같은 기준으로 다시 검증하고 남은 것만 보여줍니다.\n\n"
+        "**규칙** — C2: 기관 20일 순매수가 우위이고 필라델피아 반도체지수(SOX) 전날 종가가 200일선 위일 때만 보유. "
+        "P6: 종가가 80일선보다 3% 이상 높아지면 보유, 3% 넘게 낮아지면 현금. 체결은 신호 다음 날 종가, 편도 비용 0.15%.\n\n"
+        "**뺀 것** — 괴리율 구간 분석(방향성 없음), 개인·외국인 비중과 수급 과열 점수(기준 미달·중복), "
+        "R3 규칙(C2와 중복), R2 규칙(보유와 차이 없음).\n\n"
+        "**한계** — 두 규칙은 SK하이닉스 과거를 보고 고른 것이라 성적이 부풀려졌을 수 있습니다. 국내 대형주 22종목에 옮기면 "
+        "샤프가 나아진 종목은 C2 9%, P6 18%뿐입니다. 그래서 아래 장부에 실제 결과를 따로 기록합니다.",
         key="overheat",
     )
-
-    st.warning(
-        "**SK하이닉스 한정 · 참고용.** 삼성전자·국내 대형주·마이크론에서는 대부분 재현되지 않았고, "
-        "확률은 평균보다 몇 %p 높고 낮은 수준이라 매매 신호가 아닙니다."
-    )
-    # 분석에 쓰는 조작은 여기 한 줄로 모은다. 아래 '지금 상황'과 '괴리율 구간'이 같은 값을 따른다.
-    ctl_period, ctl_boundary = st.columns(2)
-    ctl_period.radio(
-        "분석 기간", ["전체 (약 21년)", "최근 10년"], index=1, horizontal=True, key="overheat_situation_period",
-        help="기본은 최근 10년입니다. 괴리율 그래프의 정비례는 2016년 이후에서 성립하고 2005~2015년을 포함하면 깨집니다"
-             "('괴리율 구간' 탭의 '기간을 바꿔 보면' 표). 전체로 늘리면 표본이 많아 확률은 안정적이지만 시대가 섞입니다.",
-    )
-    ctl_boundary.radio(
-        "구간 경계 방식 (괴리율 구간)", ["전체 분포 (옛 방식, 기본)", "점-시점 (엄격: 그날까지의 분포만)"], index=0,
-        horizontal=True, key="overheat_boundary_mode",
-        help="전체 분포는 구간 경계를 선택한 기간 전체로 정해 미래 정보가 섞인 낙관적 방식이고, 점-시점은 그날까지의 분포만 씁니다.",
-    )
-    with st.expander("백테스트 조건 조정"):
-        param_col1, param_col2, param_col3 = st.columns(3)
-        OVERHEAT_MA_WINDOW = param_col1.slider(
-            "이동평균 기간 (일)", min_value=10, max_value=120, value=OVERHEAT_DEFAULT_MA_WINDOW, step=5,
-            key="overheat_ma_window",
-        )
-        OVERHEAT_HORIZON = param_col2.slider(
-            "예측 기간 (거래일) — 괴리율 구간 분석용", min_value=5, max_value=40, value=OVERHEAT_DEFAULT_HORIZON, step=1,
-            key="overheat_horizon",
-            help="'지금 상황'의 확률은 10거래일·±7%로 고정(검증 기준)이고, 이 슬라이더는 아래 괴리율 구간 분석에만 적용됩니다.",
-        )
-        OVERHEAT_DRAWDOWN_THRESHOLD = param_col3.slider(
-            "하락·상승 기준 (%)", min_value=3, max_value=20, value=int(OVERHEAT_DEFAULT_THRESHOLD * 100), step=1,
-            key="overheat_threshold",
-        ) / 100
-
     try:
-        _ov_t = time.monotonic()
         hist_full = fetch_long_history_live(TICKER, years=25)
-        if _BOOT_PROFILE:
-            print(f"[boot]     과열도: 장기 이력 fetch {time.monotonic() - _ov_t:.2f}s", flush=True)
-        if len(hist_full) < 700:
+        confirmed = signal_lab.drop_incomplete_last_row(hist_full).reset_index(drop=True)
+        sit = _cached_situation(confirmed.tail(2520).reset_index(drop=True), OVERHEAT_DEFAULT_MA_WINDOW)
+        if not sit.get("ok"):
             st.warning("백테스트에 충분한 과거 데이터가 없습니다.")
             return
-        if len(hist_full) < 2000:
-            st.caption(":orange[장기 이력 파일(KIS)이 없는 종목이거나 아직 만드는 중이라 최근 700거래일로 계산했습니다 — "
-                       "결과가 21년·10년 기준과 다를 수 있습니다.]")
-        tab_now, tab_dev, tab_strat = st.tabs(["지금 상황", "괴리율 구간", "전략·장부"])
-        with tab_now:
-            rep = _render_overheat_situation(hist_full, OVERHEAT_MA_WINDOW, signal_lab.HORIZON, signal_lab.THRESHOLD)
-            st.divider()
-            _render_risk_rules_section(hist_full)
-        # 괴리율 구간 분석도 위 '분석 기간' 선택을 따른다(둘이 다른 표본을 보면 숫자가 어긋난다).
-        recent_only = str(st.session_state.get("overheat_situation_period", "")).startswith("최근")
-        period_label = "최근 10년" if recent_only else "전체 약 21년"
-        overheat_hist = (hist_full.tail(2520) if recent_only else hist_full).reset_index(drop=True)
+        own = TICKER == DEFAULT_TICKER
+        risk = {}
+        if own:
+            try:
+                sox = _cached_us_daily("%5ESOX")
+            except Exception:
+                sox = pd.DataFrame(columns=["날짜", "close"])
+                st.caption(":orange[SOX 시세를 받지 못해 C2 규칙은 계산하지 못했습니다.]")
+            risk = _cached_risk_report(confirmed, sox)
 
-        with tab_dev:
-            _subheader_with_help(
-                "이동평균 괴리율 구간 분석",
-                "괴리율을 8개 구간(하위 5·10·15·20%, 상위 20·15·10·5%)으로 나누고 구간별 하락·상승 확률과 이후 평균 수익을 봅니다. "
-                "예전 탭의 그래프와 같은 방식입니다.\n\n"
-                "**최근 10년에서는 괴리율이 클수록 하락 확률이 늘어나는 정비례가 나옵니다**(하위 5% 6.6% → 상위 5% 33.6%). 700일 때 보였던 "
-                "정비례(3% → 63%)가 분석 기간을 5년·7년·10년으로 늘려도 유지됩니다. 다만 ① 기간이 길수록 기울기가 완만해지고(상위 5%: 63% → 49% → "
-                "42% → 33%) ② **독립 사건이 적어** 통계적 근거가 약하며(상위 5% 구간은 700일에서 2번, 10년에서 9번 나타난 사건) ③ "
-                "**2016년 이전을 포함하면 깨집니다** — 15년에서는 약해지고 21년에서는 U자형이 됩니다(2008년 위기 때 괴리율이 낮을수록 더 크게 하락). "
-                "어느 기간까지 성립하는지는 아래 '기간을 바꿔 보면'에서 확인하세요.\n\n"
-                "**읽을 때 주의**: 기본 방식(전체 분포)은 구간 경계를 선택한 기간 전체의 분포로 정해 미래 정보가 섞인 낙관적 방식입니다. "
-                "'점-시점(엄격)'으로 바꾸면 그날까지의 분포만 써서 상위 구간의 정비례가 거의 사라집니다(상위 5% 21% vs 나머지 18%). "
-                "p값은 하락 가설(상위=더 많이, 하위=더 적게)의 단측 순열검정입니다. 상승 확률도 같이 커지므로 매도 신호가 아닙니다.",
-                key="overheat_dev",
-            )
-            boundary = st.session_state.get("overheat_boundary_mode", "전체 분포 (옛 방식, 기본)")
-            use_pit = boundary.startswith("점-시점")
-            overheat_results, overheat_results_low = _cached_overheat_results(
-                overheat_hist, OVERHEAT_MA_WINDOW, OVERHEAT_HORIZON, OVERHEAT_DRAWDOWN_THRESHOLD, use_pit)
-            overheat_result = overheat_results[OVERHEAT_QUANTILES[0]]
-            if overheat_result["n"] < 30:
-                st.warning("백테스트에 충분한 표본이 없습니다.")
-            else:
-                current_deviation = overheat_result["current_deviation"]
-                matched_quantile = None
-                for q in sorted(OVERHEAT_QUANTILES):
-                    cutoff = overheat_results[q]["hi_cutoff"]
-                    if cutoff is not None and current_deviation is not None and current_deviation >= cutoff:
-                        matched_quantile = q
-                        break
-                matched_quantile_low = None
-                for q in sorted(OVERHEAT_QUANTILES):
-                    cutoff = overheat_results_low[q]["hi_cutoff"]
-                    if cutoff is not None and current_deviation is not None and current_deviation <= cutoff:
-                        matched_quantile_low = q
-                        break
-                if matched_quantile is not None:
-                    current_regime_label = f"상위 {matched_quantile:.0%} 구간(과열)"
-                elif matched_quantile_low is not None:
-                    current_regime_label = f"하위 {matched_quantile_low:.0%} 구간(침체)"
-                else:
-                    current_regime_label = "평상시"
-                deviation_series = (overheat_hist["종가"] / overheat_hist["종가"].rolling(OVERHEAT_MA_WINDOW).mean() - 1).dropna()
-                current_rank = (
-                    float((deviation_series < current_deviation).mean())
-                    if len(deviation_series) > 0 and current_deviation is not None else None
-                )
-                st.caption(
-                    f"현재 괴리율 {current_deviation:+.1%} — {current_regime_label}"
-                    + (f" ({period_label} 분포의 {current_rank * 100:.0f}백분위)" if current_rank is not None else "")
-                    + f" · 표본 {overheat_result['n']:,}일 · 기저 하락 확률 {overheat_result['base_rate']:.1%} · 기저 상승 확률 {overheat_result['base_up_rate']:.1%}"
-                )
+        cur_dev = float(hist_full["종가"].iloc[-1] / hist_full["종가"].rolling(OVERHEAT_DEFAULT_MA_WINDOW).mean().iloc[-1] - 1)
+        says = []
+        if own and sit.get("inst"):
+            says.append(f"기관 {sit['inst']['state']}")
+        if sit.get("vol"):
+            says.append(f"변동성 {sit['vol']['bucket']}/5단계")
+        if risk.get("ok"):
+            says += [f"{r['key']} {_rule_state_text(r['weight_now'])}" for r in risk["rules"] if r["key"] in OVERHEAT_RULES_SHOWN]
+        st.markdown(f"**{sit['asof']:%m-%d} 종가 기준: {' · '.join(says)}**")
+        _render_overheat_cards(sit, cur_dev, own)
+        if risk.get("ok"):
+            _render_overheat_rules(risk)
+        _render_overheat_chart(hist_full, risk.get("p6_hold"))
+        st.caption("SK하이닉스 과거 데이터에서 고른 참고 정보입니다. 매매 신호가 아닙니다." if own else
+                   "기관 수급과 규칙은 SK하이닉스에서만 확인된 경향이라 이 종목에서는 표시하지 않습니다.")
 
-                def _row(label, r):
-                    return {
-                        "과열 구간": label,
-                        "괴리율": r["hi_cutoff"],
-                        "표본 수": r["hi_n"],
-                        "독립 사건": r["hi_events"],
-                        "하락 확률": r["hi_rate"],
-                        "p-value(하락)": r["p_value"],
-                        "상승 확률": r["hi_up_rate"],
-                        f"이후 {OVERHEAT_HORIZON}일 평균수익": r["hi_ret"],
-                    }
-
-                breakdown_rows = [
-                    _row(f"하위 {q:.0%}", overheat_results_low[q]) for q in sorted(OVERHEAT_QUANTILES)
-                ] + [
-                    _row(f"상위 {q:.0%}", overheat_results[q]) for q in sorted(OVERHEAT_QUANTILES, reverse=True)
-                ]
-                breakdown_df = pd.DataFrame(breakdown_rows).dropna(subset=["괴리율"]).sort_values("괴리율").reset_index(drop=True)
-                ret_col = f"이후 {OVERHEAT_HORIZON}일 평균수익"
-
-                fig_breakdown = go.Figure()
-                fig_breakdown.add_trace(go.Scatter(
-                    x=breakdown_df["괴리율"], y=breakdown_df["하락 확률"], name="하락 확률",
-                    mode="lines+markers", line=dict(color="#d62728"), marker=dict(size=8),
-                    customdata=breakdown_df[["과열 구간", "표본 수", "p-value(하락)", "독립 사건"]],
-                    hovertemplate="%{customdata[0]} (경계 %{x:.1%})<br>하락 확률 %{y:.1%}<br>표본 %{customdata[1]}일 · 독립 사건 %{customdata[3]}번 · p-value %{customdata[2]:.2f}<extra></extra>",
-                ))
-                fig_breakdown.add_trace(go.Scatter(
-                    x=breakdown_df["괴리율"], y=breakdown_df["상승 확률"], name="상승 확률",
-                    mode="lines+markers", line=dict(color="#2ca02c"), marker=dict(size=8),
-                    customdata=breakdown_df[["과열 구간", "표본 수", ret_col]],
-                    hovertemplate="%{customdata[0]} (경계 %{x:.1%})<br>상승 확률 %{y:.1%}<br>이후 평균수익 %{customdata[2]:+.1%}<extra></extra>",
-                ))
-                fig_breakdown.add_hline(
-                    y=overheat_result["base_rate"], line_dash="dash", line_color="#d62728", opacity=0.5,
-                    annotation_text="기저 하락 확률", annotation_position="bottom right",
-                )
-                fig_breakdown.add_hline(
-                    y=overheat_result["base_up_rate"], line_dash="dash", line_color="#2ca02c", opacity=0.5,
-                    annotation_text="기저 상승 확률", annotation_position="top right",
-                )
-                if current_deviation is not None:
-                    fig_breakdown.add_vline(
-                        x=current_deviation, line_dash="dot", line_color="gray",
-                        annotation_text="현재 괴리율", annotation_position="bottom",
-                    )
-                fig_breakdown.update_xaxes(title_text="괴리율 경계", tickformat=".0%")
-                fig_breakdown.update_yaxes(title_text=f"{OVERHEAT_HORIZON}거래일 내 확률", tickformat=".0%")
-                _style_chart_mobile(fig_breakdown, title=f"괴리율 구간별 하락·상승 확률 ({period_label}, {'점-시점' if use_pit else '전체 분포'} 경계)")
-                st.plotly_chart(fig_breakdown, width="stretch", key="chart_overheat_breakdown", config=PLOTLY_CONFIG)
-
-                shown = breakdown_df.copy()
-                shown["괴리율"] = shown["괴리율"].map(lambda v: f"{v:+.1%}")
-                shown["표본 수"] = shown["표본 수"].map(lambda v: f"{v:,}일")
-                shown["독립 사건"] = shown["독립 사건"].map(lambda v: f"{v}번")
-                shown["하락 확률"] = shown["하락 확률"].map(lambda v: f"{v:.1%}" if pd.notna(v) else "N/A")
-                shown["상승 확률"] = shown["상승 확률"].map(lambda v: f"{v:.1%}" if pd.notna(v) else "N/A")
-                shown["p-value(하락)"] = shown["p-value(하락)"].map(lambda v: f"{v:.2f}" if pd.notna(v) else "-")
-                shown[ret_col] = shown[ret_col].map(lambda v: f"{v:+.1%}" if pd.notna(v) else "N/A")
-                core_cols = ["과열 구간", "괴리율", "하락 확률", "상승 확률", "독립 사건"]
-                st.dataframe(shown[core_cols], hide_index=True, width="stretch")
-                st.caption("독립 사건 = 그 구간이 5거래일 넘게 끊겨 따로 나타난 횟수. 표본 수(일)가 아니라 이 숫자가 실제 근거의 개수입니다.")
-                with st.expander("표본 수·p-value·평균수익까지 보기"):
-                    st.dataframe(shown, hide_index=True, width="stretch")
-                    st.caption("p-value(하락)는 순열검정 단측: 상위=하락이 더 많다 / 하위=하락이 더 적다는 가설.")
-                with st.expander("기간을 바꿔 보면 — 이 정비례는 어디까지 성립하나"):
-                    rb = _cached_dev_robustness(hist_full, OVERHEAT_MA_WINDOW, OVERHEAT_HORIZON, OVERHEAT_DRAWDOWN_THRESHOLD)
-                    if rb.empty:
-                        st.caption("계산할 이력이 부족합니다.")
-                    else:
-                        fmt = rb.copy()
-                        for c in ["기저 하락", "하위5%", "하위10%", "하위15%", "하위20%", "상위20%", "상위15%", "상위10%", "상위5%"]:
-                            fmt[c] = fmt[c].map(lambda v: f"{v:.0%}")
-                        fmt["순위상관"] = fmt["순위상관"].map(lambda v: f"{v:+.2f}")
-                        fmt["상위5% 독립사건"] = fmt["상위5% 독립사건"].map(lambda v: f"{v}번")
-                        st.dataframe(fmt, hide_index=True, width="stretch")
-                        st.caption("각 줄은 그 기간 안에서 구간 경계를 다시 정해 8구간 하락 확률을 구한 것이고, 순위상관 +1.00은 괴리율이 클수록 하락 확률이 "
-                                   "빠짐없이 늘어났다는 뜻입니다. 최근 700일~10년은 +1.00으로 유지되지만 2005~2015년에는 음수입니다(위기 때 괴리율이 낮을수록 "
-                                   "더 크게 하락). 2016~2020년과 2021~2026년을 따로 보면 둘 다 양수이고, 2016~2020년 경계를 2021~2026년에 그대로 적용해도 "
-                                   "하위5% 8% · 하위10% 13% · 나머지 20% · 상위10% 23% · 상위5% 25%로 이어졌습니다. 즉 2016년 이후에 한해 성립한 규칙입니다.")
-
-                overheat_hist_ma = overheat_hist.copy()
-                overheat_hist_ma["MA"] = overheat_hist_ma["종가"].rolling(OVERHEAT_MA_WINDOW).mean()
-                overheat_hist_ma["괴리율"] = overheat_hist_ma["종가"] / overheat_hist_ma["MA"] - 1
-                overheat_chart_df = overheat_hist_ma.dropna(subset=["괴리율"])
-
-                fig_overheat = make_subplots(specs=[[{"secondary_y": True}]])
-                fig_overheat.add_trace(
-                    go.Scatter(x=overheat_chart_df["날짜"], y=overheat_chart_df["괴리율"], name=f"종가/{OVERHEAT_MA_WINDOW}일선 괴리율", line=dict(color="#1f77b4")),
-                    secondary_y=False,
-                )
-                fig_overheat.add_trace(
-                    go.Scatter(x=overheat_chart_df["날짜"], y=overheat_chart_df["종가"], name="종가", line=dict(color="#d62728")),
-                    secondary_y=True,
-                )
-                fig_overheat.add_hline(y=0, line_dash="dash", line_color="gray", secondary_y=False)
-                if len(overheat_chart_df) > 0:
-                    band_cutoffs = {q: float(overheat_chart_df["괴리율"].quantile(1 - q)) for q in OVERHEAT_QUANTILES}
-                    for q in sorted(OVERHEAT_QUANTILES)[:2]:  # 상위 5·10%만. 4개를 다 그리면 점선과 글자가 겹친다
-                        fig_overheat.add_hline(
-                            y=band_cutoffs[q], line_dash="dot", line_color="orange", secondary_y=False,
-                            annotation_text=f"상위 {q:.0%}", annotation_position="top right",
-                        )
-                _style_chart_mobile(fig_overheat, title=f"종가/{OVERHEAT_MA_WINDOW}일 이동평균 괴리율 vs 주가")
-                fig_overheat.update_yaxes(title_text="괴리율", tickformat=".0%", secondary_y=False)
-                fig_overheat.update_yaxes(title_text="종가(원)", type="log", secondary_y=True)
-                fig_overheat.update_xaxes(rangeslider_visible=True)
-                st.plotly_chart(fig_overheat, width="stretch", key="chart_overheat", config=PLOTLY_CONFIG)
-                st.caption("차트 하단 슬라이더를 드래그하면 보고 싶은 기간만 확대해서 볼 수 있습니다. 종가 축은 로그 눈금입니다.")
-
-        overheat_summary = _cached_overheat_summary(
-            hist_full, OVERHEAT_MA_WINDOW, OVERHEAT_HORIZON, OVERHEAT_DRAWDOWN_THRESHOLD, TICKER)
-
-        with tab_strat:
-            _render_overheat_strategy(hist_full, OVERHEAT_MA_WINDOW)
-            st.divider()
-            _render_ledger_section(hist_full)
+        overheat_summary = _cached_overheat_summary(hist_full, TICKER)
+        if own:
+            with st.expander(f"전향 검증 장부 (판정은 {signal_ledger.MIN_DAYS_TO_JUDGE}거래일부터)"):
+                _render_ledger_section(hist_full)
     except Exception as e:
         st.error(f"가격 과열도 백테스트에 실패했습니다: {e}")
-
-
-def _render_overheat_strategy(hist: pd.DataFrame, ma_window: int) -> None:
-    """이동평균 추세추종 전략 백테스트. 옛 화면은 당일 종가 판정·당일 체결·비용 0%·최근 6개월이라 낙관적이었다."""
-    _subheader_with_help(
-        "이동평균 추세추종 전략 백테스트 (참고용)",
-        f"주가가 {ma_window}일 이동평균선 위(괴리율 ≥ +밴드)로 올라오면 사고, 아래(< -밴드)로 내려가면 파는 전략입니다. "
-        "**밴드**는 이동평균선 근처에서 사고팔기를 반복하는 휩쏘를 줄입니다 — 80일선에서 ±3%를 넣으면 21년 중 "
-        "5개 하위기간 모두에서 샤프가 좋아졌고(21년 0.65→0.84, 10년 0.88→1.10) 연 거래가 6.3회에서 1.8회로 줄었습니다. "
-        "120일·200일선에서는 개선이 불안정해 80일선 전제로만 말할 수 있습니다.\n\n"
-        "**현실성**: 체결은 기본적으로 신호 다음 날 종가, 왕복 비용 0.3%(매도세·수수료·슬리피지)를 뺍니다. "
-        "옛 화면은 당일 종가에 체결하고 비용이 0이어서 실제보다 좋게 나왔습니다. 세금·환율 영향은 여전히 빠져 있습니다.\n\n"
-        "**결과 해석**: 10년에서는 단순 보유와 연 수익이 같고(둘 다 약 41%) 최대 낙폭만 조금 줄었습니다(-48% vs -57%). "
-        "21년에서는 낙폭이 크게 줄지만(-53% vs -85%) 샤프는 비슷합니다. 하락장이 길었던 구간(2005~09, 2020~22)에서만 "
-        "단순 보유를 이겼고 상승장에서는 졌습니다. 낙폭 방어 수단이지 수익을 늘리는 수단은 아닙니다. 매매 신호가 아닙니다.",
-        key="strategy",
-    )
-    c1, c2, c3, c4 = st.columns(4)
-    years_opt = c1.selectbox("백테스트 기간", ["최근 1년", "최근 3년", "최근 5년", "최근 10년", "전체"], index=3,
-                             key="overheat_strategy_years")
-    band_pct = c2.slider("밴드 (±%)", min_value=0, max_value=6, value=3, step=1, key="overheat_strategy_band")
-    lag_opt = c3.selectbox("체결 시점", ["다음 날 종가 (권장)", "신호 당일 종가 (옛 방식)"], index=0,
-                           key="overheat_strategy_lag")
-    cost_pct = c4.slider("왕복 비용 (%)", min_value=0.0, max_value=1.0, value=0.3, step=0.1, key="overheat_strategy_cost")
-    years = {"최근 1년": 1, "최근 3년": 3, "최근 5년": 5, "최근 10년": 10}.get(years_opt)
-    last_date = hist["날짜"].max()
-    period_start = hist["날짜"].min() if years is None else last_date - pd.Timedelta(days=years * 365.25)
-    res = signal_lab.run_ma_strategy(
-        hist, ma_window, period_start, band=band_pct / 100, lag=0 if lag_opt.startswith("신호") else 1,
-        cost=cost_pct / 100)
-    if res["strategy"] is None or res["n_days"] < 30:
-        st.warning("선택한 기간에 데이터가 부족합니다.")
-        return
-    s, b = res["strategy"], res["buy_hold"]
-    sc1, sc2, sc3, sc4 = st.columns(4)
-    sc1.metric("연 수익률(CAGR) 전략 / 보유", f"{s['cagr']:+.1%} / {b['cagr']:+.1%}")
-    sc2.metric("최대 낙폭 전략 / 보유", f"{s['mdd']:.0%} / {b['mdd']:.0%}")
-    sc3.metric("샤프 전략 / 보유", f"{s['sharpe']:.2f} / {b['sharpe']:.2f}")
-    sc4.metric("거래 횟수", f"{len(res['trades'])}회", delta=f"연 {res['trades_per_year']:.1f}회", delta_color="off")
-    dev_now = res["current_deviation"]
-    state_txt = f"현재 상태: **{res['state']}** (괴리율 {dev_now:+.1%}, 밴드 ±{band_pct}%)" if dev_now is not None else f"현재 상태: **{res['state']}**"
-    if res["pending"]:
-        kind, when = res["pending"]
-        state_txt += f" · {pd.Timestamp(when):%Y-%m-%d} 신호로 다음 거래일 종가에 {'매수' if kind == 'buy' else '매도'} 예정"
-    st.markdown(state_txt)
-    st.caption(
-        f"기간: {res['period_start']:%Y-%m-%d} – {res['period_end']:%Y-%m-%d} ({res['years']:.1f}년)"
-        + (f" · 마지막 매수 포지션 미청산, 평가손익 {res['unrealized_return']:+.1%} 포함" if res["still_open"] and res["unrealized_return"] is not None else "")
-    )
-    if res["trades"]:
-        trades_df = pd.DataFrame(res["trades"])
-        show = trades_df.assign(
-            매수일=trades_df["buy_date"].dt.strftime("%Y-%m-%d"), 매도일=trades_df["sell_date"].dt.strftime("%Y-%m-%d"),
-            매수가=trades_df["buy_price"].map(lambda v: f"{v:,.0f}"), 매도가=trades_df["sell_price"].map(lambda v: f"{v:,.0f}"),
-            수익률=trades_df["ret"].map(lambda v: f"{v:+.1%}"),
-        )[["매수일", "매수가", "매도일", "매도가", "수익률"]]
-        with st.expander(f"거래 내역 ({len(show)}건, 비용 반영)"):
-            st.dataframe(show, hide_index=True, width="stretch")
-    eq, bh = res["equity_curve"], res["bh_curve"]
-    fig_strategy = go.Figure()
-    fig_strategy.add_trace(go.Scatter(x=eq["날짜"], y=eq["자산가치"], name="전략", line=dict(color="#2ca02c")))
-    fig_strategy.add_trace(go.Scatter(x=bh["날짜"], y=bh["자산가치"], name="buy & hold", line=dict(color="#888888", dash="dot")))
-    _style_chart_mobile(fig_strategy, title="전략 vs buy & hold 자산가치 (시작=1, 로그 눈금)")
-    fig_strategy.update_yaxes(title_text="자산가치(배)", type="log")
-    st.plotly_chart(fig_strategy, width="stretch", key="chart_overheat_strategy", config=PLOTLY_CONFIG)
 
 
 # 탭 하나를 프래그먼트로 둔다. 안에 있는 위젯(표시 품목·기간 슬라이더 등)을 건드리면

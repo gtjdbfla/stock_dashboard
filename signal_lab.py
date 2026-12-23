@@ -223,175 +223,6 @@ def early_signal_report(hist: pd.DataFrame, horizon: int = HORIZON, thr: float =
 
 # ── 괴리율(가격 과열도) ──────────────────────────────────────────────────────
 
-def run_overheat_pit(df: pd.DataFrame, price_col: str, ma_window: int, horizon: int,
-                     quantile: float = 0.2, drawdown_threshold: float = 0.05,
-                     gain_threshold: float | None = None, side: str = "high",
-                     point_in_time: bool = True) -> dict:
-    """ai_inputs.run_overheat_backtest와 같은 키를 돌려주되 **순열 p값**을 쓴다(구간 경계는 두 가지 방식).
-
-    - point_in_time=True(엄격): 각 날짜가 상위(하위) quantile 구간인지는 그날 이전 과거 분포만으로 판정한다.
-    - point_in_time=False(옛 탭 방식): 주어진 이력 전체의 분포로 경계를 한 번 정한다. 미래 분포가 섞여 낙관적이지만,
-      "괴리율이 클수록 하락 확률이 늘어난다"는 정비례 그래프는 이 방식에서 최근 10년에 성립했다(2005~2015엔 반대).
-    - p값은 추세 방향 가설의 단측 검정이다: 상위(과열)는 하락이 더 많다, 하위(침체)는 하락이 더 적다.
-    - hi_cutoff는 화면의 '현재 기준 경계'(전체 이력 분포)로, 오늘 어느 구간인지 보여주는 용도다.
-    - 상승 확률과 이후 horizon일 평균수익도 같이 돌려준다. 과열 구간은 하락 확률만이 아니라
-      상승 확률과 평균수익도 같이 높았다(10년: 상승 60~64% vs 30%, 평균수익 +6.5% vs +2.1%).
-    """
-    gain_threshold = drawdown_threshold if gain_threshold is None else gain_threshold
-    price = df[price_col].astype(float).reset_index(drop=True)
-    dev = (price / price.rolling(ma_window).mean() - 1)
-    dd, up, ret = forward_stats(price, horizon)
-    result = {
-        "ma_window": ma_window, "horizon": horizon, "quantile": quantile, "side": side,
-        "drawdown_threshold": drawdown_threshold, "gain_threshold": gain_threshold, "n": 0,
-        "hi_n": 0, "rest_n": 0, "hi_rate": None, "rest_rate": None, "base_rate": None, "p_value": None,
-        "hi_up_rate": None, "rest_up_rate": None, "base_up_rate": None, "up_p_value": None,
-        "hi_ret": None, "rest_ret": None, "hi_cutoff": None, "current_deviation": None,
-        "current_regime": None, "point_in_time": point_in_time, "hi_events": 0,
-    }
-    dev_all = dev.dropna()
-    if len(dev_all):
-        result["current_deviation"] = float(dev_all.iloc[-1])
-        result["hi_cutoff"] = float(dev_all.quantile(1 - quantile if side == "high" else quantile))
-
-    q_cut = 1 - quantile if side == "high" else quantile
-    dv = dev.to_numpy()
-    if point_in_time:
-        cut = dev.expanding(min_periods=MIN_PIT).quantile(q_cut).shift(1).to_numpy()
-        valid = ~np.isnan(cut) & ~np.isnan(dv) & ~np.isnan(dd)
-    else:
-        known = ~np.isnan(dv) & ~np.isnan(dd)
-        cut = np.full(len(dv), np.quantile(dv[known], q_cut) if known.sum() else np.nan)
-        valid = known
-    result["n"] = int(valid.sum())
-    if result["n"] < 30:
-        return result
-    grp = (dv >= cut) if side == "high" else (dv <= cut)
-    grp = grp & valid
-    rest = (~grp) & valid
-    down = (dd <= -drawdown_threshold).astype(float)
-    gain = (up >= gain_threshold).astype(float)
-    result["hi_n"], result["rest_n"] = int(grp.sum()), int(rest.sum())
-    result["hi_events"] = episodes(grp)
-    if grp.sum() == 0 or rest.sum() == 0:
-        return result
-    result["hi_rate"], result["rest_rate"] = float(down[grp].mean()), float(down[rest].mean())
-    result["base_rate"] = float(down[valid].mean())
-    result["hi_up_rate"], result["rest_up_rate"] = float(gain[grp].mean()), float(gain[rest].mean())
-    result["base_up_rate"] = float(gain[valid].mean())
-    result["hi_ret"], result["rest_ret"] = float(ret[grp].mean()), float(ret[rest].mean())
-    ylab = np.where(valid, down, np.nan)
-    _, result["p_value"] = perm_p(grp, ylab, horizon, expect="greater" if side == "high" else "less")
-    ylab = np.where(valid, gain, np.nan)
-    _, result["up_p_value"] = perm_p(grp, ylab, horizon, expect="greater")
-    cdev = result["current_deviation"]
-    cc = result["hi_cutoff"]
-    in_group = cdev is not None and cc is not None and ((cdev >= cc) if side == "high" else (cdev <= cc))
-    result["current_regime"] = (f"과열 (상위 {quantile:.0%})" if side == "high" else f"침체 (하위 {quantile:.0%})") if in_group else "평상시"
-    return result
-
-
-# ── 이동평균 추세추종 전략 ────────────────────────────────────────────────────
-
-def _perf(daily: np.ndarray) -> dict:
-    daily = np.asarray(daily, dtype=float)
-    if len(daily) < 2:
-        return {"cagr": None, "mdd": None, "sharpe": None, "total": None}
-    eq = np.cumprod(1 + daily)
-    years = len(daily) / TRADING_DAYS
-    mdd = float((eq / np.maximum.accumulate(eq) - 1).min())
-    sd = daily.std()
-    return {"cagr": float(eq[-1] ** (1 / years) - 1) if years > 0 else None, "mdd": mdd,
-            "sharpe": float(daily.mean() / sd * np.sqrt(TRADING_DAYS)) if sd > 0 else None,
-            "total": float(eq[-1] - 1)}
-
-
-def run_ma_strategy(df: pd.DataFrame, ma_window: int, period_start, band: float = 0.03,
-                    lag: int = 1, cost: float = 0.003) -> dict:
-    """주가가 이동평균 위일 때만 보유하는 추세추종 전략.
-
-    - 진입: 괴리율 >= +band, 청산: 괴리율 < -band (밴드가 휩쏘를 줄인다 — 80일선에서 5개 하위기간
-      모두 샤프가 개선됐고 연 거래가 6.3→1.8회가 됐다).
-    - lag: 신호가 난 날 종가 기준으로 lag일 뒤 종가에 체결(기본 1 = 다음 날). 옛 화면은 당일 종가
-      판정·당일 체결(lag=0)이라 낙관적이었다.
-    - cost: 왕복 비용(매도세+수수료+슬리피지). 청산할 때 한 번 뺀다.
-    이동평균은 period_start 이전 이력을 포함해 계산한다(워밍업 손실 없음).
-    """
-    d = df.sort_values("날짜").reset_index(drop=True)
-    price = d["종가"].astype(float).to_numpy()
-    dev = (d["종가"].astype(float) / d["종가"].astype(float).rolling(ma_window).mean() - 1).to_numpy()
-    dates = d["날짜"].to_numpy()
-    n = len(d)
-    start_idx = int(np.searchsorted(dates, np.datetime64(pd.Timestamp(period_start)), side="left"))
-    result = {"n_days": max(0, n - start_idx), "trades": [], "still_open": False, "unrealized_return": None,
-              "equity_curve": None, "bh_curve": None, "strategy": None, "buy_hold": None,
-              "period_start": None, "period_end": None, "state": None, "pending": None,
-              "ma_window": ma_window, "band": band, "lag": lag, "cost": cost}
-    first = max(start_idx, ma_window)           # 괴리율이 정의되는 첫 날부터
-    if n - first < 30:
-        return result
-
-    # 신호 → 체결 일정
-    in_pos = False
-    fills = {}                                  # 체결 인덱스 → 'buy'/'sell'
-    pending = None
-    for i in range(first, n):
-        if not in_pos and dev[i] >= band:
-            in_pos = True
-            j = i + lag
-            if j <= n - 1:
-                fills[j] = "buy"
-            else:
-                pending = ("buy", dates[i])
-        elif in_pos and dev[i] < -band:
-            in_pos = False
-            j = i + lag
-            if j <= n - 1:
-                fills[j] = "sell"
-            else:
-                pending = ("sell", dates[i])
-    # lag로 같은 날 사고팔기가 겹치면 마지막 지시가 이긴다(위에서 dict로 덮어씀)
-
-    held = False
-    entry = None
-    trades = []
-    daily = np.zeros(n)
-    for t in range(first, n):
-        if held:
-            daily[t] = price[t] / price[t - 1] - 1
-        action = fills.get(t)
-        if action == "buy" and not held:
-            held, entry = True, (dates[t], price[t])
-        elif action == "sell" and held:
-            held = False
-            ret = price[t] / entry[1] - 1
-            daily[t] -= cost                    # 왕복 비용은 청산일에 반영
-            trades.append({"buy_date": pd.Timestamp(entry[0]), "sell_date": pd.Timestamp(dates[t]),
-                           "buy_price": float(entry[1]), "sell_price": float(price[t]),
-                           "ret": float((1 + ret) * (1 - cost) - 1)})
-            entry = None
-    seg = slice(first, n)
-    bh = np.zeros(n)
-    bh[first + 1:] = price[first + 1:] / price[first:-1] - 1
-    result["trades"] = trades
-    result["still_open"] = held
-    if held and entry is not None:
-        result["unrealized_return"] = float(price[-1] / entry[1] - 1)
-    result["strategy"] = _perf(daily[seg][1:])
-    result["buy_hold"] = _perf(bh[seg][1:])
-    result["period_start"], result["period_end"] = pd.Timestamp(dates[first]), pd.Timestamp(dates[-1])
-    result["equity_curve"] = pd.DataFrame({"날짜": dates[seg], "자산가치": np.cumprod(1 + daily[seg])})
-    result["bh_curve"] = pd.DataFrame({"날짜": dates[seg], "자산가치": np.cumprod(1 + bh[seg])})
-    result["state"] = "보유" if held else "현금"
-    result["pending"] = pending
-    result["years"] = (n - first) / TRADING_DAYS
-    result["trades_per_year"] = len(trades) / result["years"] if result["years"] > 0 else None
-    result["current_deviation"] = float(dev[-1]) if not np.isnan(dev[-1]) else None
-    return result
-
-
-# ── 가격 과열도 탭: 지금 상황 + 지표별 경향성 ────────────────────────────────────
-
 def pit_percentile(x, min_periods: int = MIN_PIT) -> np.ndarray:
     """각 값이 '그 이전' 과거 값들 중 몇 %보다 큰가(0~1). 과거가 min_periods개 미만이면 NaN."""
     import bisect
@@ -405,36 +236,6 @@ def pit_percentile(x, min_periods: int = MIN_PIT) -> np.ndarray:
             out[i] = bisect.bisect_left(srt, v) / len(srt)
         bisect.insort(srt, v)
     return out
-
-
-def shift_corr_p(x, y, horizon: int):
-    """x(연속값)와 y(0/1)의 순위상관과, 모든 원형 이동(2·horizon 이상)을 다 해 본 정확 순열 p(양측).
-
-    FFT로 모든 이동의 상관을 한 번에 구한다 — 무작위 순열보다 빠르고 재현 가능하다.
-    이동할 때마다 짝이 맞는 구간이 달라지지만 정규화는 고정해 관측값과 같은 식으로 비교한다.
-    """
-    from scipy.stats import rankdata
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-    n = len(x)
-    vx, vy = ~np.isnan(x), ~np.isnan(y)
-    if (vx & vy).sum() < 100 or n < 8 * horizon:
-        return None, None
-
-    def z(a, v):
-        out = np.zeros(n)
-        r = rankdata(a[v])
-        out[v] = (r - r.mean()) / (r.std() + 1e-12)
-        return out
-
-    zx, zy = z(x, vx), z(y, vy)
-    norm = np.sqrt((zx ** 2).sum() * (zy ** 2).sum())
-    cc = np.fft.irfft(np.fft.rfft(zy) * np.conj(np.fft.rfft(zx)), n=n) / norm   # cc[k] = Σ zx[i]·zy[i+k]
-    obs = float(cc[0])
-    ks = np.arange(2 * horizon, n - 2 * horizon)
-    sims = cc[ks]
-    p = float((1 + (np.abs(sims) >= abs(obs)).sum()) / (1 + len(sims)))
-    return obs, p
 
 
 def wilson_ci(k: float, n: int, z: float = 1.96):
@@ -462,126 +263,49 @@ def drop_incomplete_last_row(hist: pd.DataFrame, now=None) -> pd.DataFrame:
     return hist
 
 
-# 지표 정의: (키, 이름, 방향성 있음?, 설명). 방향성 없음 = 하락·상승 둘 다 커지는 변동폭 지표.
-INDICATORS = [
-    ("flow_heat", "수급 과열 점수", True, "개인 순매수 비중↑ · 기관·외국인 순매수 비중↓ 를 합친 점수(과거 백분위 평균)"),
-    ("retail", "개인 순매수 비중 (20일)", True, "20일간 개인 순매수 ÷ 거래량"),
-    ("inst_slope", "기관 20일 순매수 기울기", True, "기관 20일 누적 순매수의 기울기 ÷ 평균 거래량"),
-    ("inst", "기관 순매수 비중 (20일)", True, "20일간 기관 순매수 ÷ 거래량"),
-    ("frgn", "외국인 순매수 비중 (20일)", True, "20일간 외국인 순매수 ÷ 거래량"),
-    ("dev", "이동평균 괴리율", True, "종가 ÷ 이동평균 − 1"),
-    ("vol", "변동성 (20일)", False, "일간 수익률의 20일 표준편차 — 하락·상승 둘 다 커지는 변동폭 지표"),
-]
-
-
 def _bucket(pct: np.ndarray, k: int = 5) -> np.ndarray:
     b = np.floor(pct * k) + 1
     return np.where(np.isnan(pct), np.nan, np.clip(b, 1, k))
 
 
 def situation_report(hist: pd.DataFrame, ma_window: int = 80, horizon: int = 10, thr: float = 0.07) -> dict:
-    """가격 과열도 탭의 '지금 상황': 지표별로 지금이 과거 분포의 어디쯤이고, 그 위치에서 이후 하락·상승 확률이 얼마였나.
+    """가격 과열도 탭의 '지금 상황': 기관 수급 상태의 상승 확률, 변동성 위치의 큰 움직임 확률, 괴리율.
 
-    - 모든 분위는 점-시점이다(그날 이전 분포만 사용). 확률은 그 분위에 있던 모든 과거 날짜의 실제 비율이다.
-    - 경향성은 지표(백분위)와 이후 하락·상승 여부의 순위상관과 정확 순열 p다. 하락·상승 기준은 horizon일 안에
-      종가 대비 최대 낙폭 <= -thr / 최대 상승 >= +thr.
-    - 헤드라인: 하락 확률 = 수급 과열 점수(방향성 지표 중 하락과 가장 강한 경향), 상승 확률 = 기관이
-      20일간 순매수 우위일 때(조기신호 탭과 같은 기준 — 10년 검증 42% vs 23%).
+    2026-12-23 재검증(CONTEXT.md §5)에서 남긴 것만 계산한다. 개인·외국인 순매수 비중, 수급 과열 점수, 괴리율 구간은
+    기준에 못 미치거나 서로 겹쳐서 뺐다. 분위는 점-시점(그날 이전 분포만)이고, 확률은 같은 상태였던 과거 날짜 중
+    horizon일 안에 종가가 +thr 이상 오른(up) / -thr 이하로 내린(dn) / 둘 중 하나라도 겪은(big) 날의 실제 비율이다.
     """
     h = hist.sort_values("날짜").reset_index(drop=True)
     out = {"ok": False, "horizon": horizon, "thr": thr, "ma_window": ma_window, "n": len(h)}
     if len(h) < MIN_PIT + 3 * horizon + 100:
         return out
     price = h["종가"].astype(float)
-    vol = h["거래량"].astype(float)
-    r = price.pct_change()
-
-    def share(col):
-        return (h[col].astype(float).rolling(20).sum() / vol.rolling(20).sum()).to_numpy()
-
-    f = flow_frame(h)
-    raw = {
-        "retail": share("개인"), "inst": share("기관"), "frgn": share("외국인"),
-        "inst_slope": f["inst_n"].to_numpy(),
-        "dev": (price / price.rolling(ma_window).mean() - 1).to_numpy(),
-        "vol": r.rolling(20).std().to_numpy(),
-    }
-    pct = {k: pit_percentile(v) for k, v in raw.items()}
-    heat = np.vstack([pct["retail"], 1 - pct["inst"], 1 - pct["frgn"]]).T
-    raw["flow_heat"] = np.where(np.isnan(heat).any(axis=1), np.nan, heat.mean(axis=1))
-    pct["flow_heat"] = pit_percentile(raw["flow_heat"])
-
     dd, up, _ = forward_stats(price, horizon)
     known = ~np.isnan(dd)
-    y_dn = np.where(known, (dd <= -thr).astype(float), np.nan)
-    y_up = np.where(known, (up >= thr).astype(float), np.nan)
-    out["base"] = {"dn": float(np.nanmean(y_dn)), "up": float(np.nanmean(y_up))}
-    out["asof"] = h["날짜"].iloc[-1]
-    out["start"] = h["날짜"].iloc[0]
+    y = {"dn": dd <= -thr, "up": up >= thr}
+    y["big"] = y["dn"] | y["up"]
+    out["base"] = {k: float(v[known].mean()) for k, v in y.items()}
+    out["asof"], out["start"] = h["날짜"].iloc[-1], h["날짜"].iloc[0]
+    out["dev"] = float(price.iloc[-1] / price.rolling(ma_window).mean().iloc[-1] - 1)
 
-    indicators = []
-    for key, name, directional, desc in INDICATORS:
-        pc = pct[key]
-        b = _bucket(pc)
-        now_pct = float(pc[-1]) if not np.isnan(pc[-1]) else None
-        now_b = int(b[-1]) if not np.isnan(b[-1]) else None
-        rows = []
-        for q in range(1, 6):
-            m = (b == q) & known
-            nq = int(m.sum())
-            rows.append({"분위": q, "표본": nq,
-                         "하락": float(y_dn[m].mean()) if nq else None,
-                         "상승": float(y_up[m].mean()) if nq else None})
-        rho_dn, p_dn = shift_corr_p(pc, y_dn, horizon)
-        rho_up, p_up = shift_corr_p(pc, y_up, horizon)
-        indicators.append({
-            "key": key, "name": name, "directional": directional, "desc": desc,
-            "raw": float(raw[key][-1]) if not np.isnan(raw[key][-1]) else None,
-            "pct": now_pct, "bucket": now_b, "table": pd.DataFrame(rows),
-            "rho_dn": rho_dn, "p_dn": p_dn, "rho_up": rho_up, "p_up": p_up,
-            "strength": max(abs(rho_dn or 0), abs(rho_up or 0)),
-        })
-    indicators.sort(key=lambda d: d["strength"], reverse=True)
-    out["indicators"] = indicators
-    by_key = {d["key"]: d for d in indicators}
+    slope = flow_frame(h)["inst_slope"].to_numpy()
+    if not np.isnan(slope[-1]):
+        state = bool(slope[-1] > 0)
+        m = ((slope > 0) == state) & ~np.isnan(slope) & known
+        n = int(m.sum())
+        if n:
+            out["inst"] = {"state": "순매수 우위" if state else "순매도 우위", "n": n, "positive": state,
+                           "up": float(y["up"][m].mean()), "dn": float(y["dn"][m].mean()),
+                           "ci": wilson_ci(y["up"][m].sum(), n)}
 
-    # 헤드라인: 하락 확률(수급 과열 점수 현재 분위)
-    heat_ind = by_key["flow_heat"]
-    if heat_ind["bucket"] is not None:
-        row = heat_ind["table"][heat_ind["table"]["분위"] == heat_ind["bucket"]].iloc[0]
-        k = row["하락"] * row["표본"]
-        out["headline_dn"] = {"rate": float(row["하락"]), "n": int(row["표본"]), "bucket": heat_ind["bucket"],
-                              "ci": wilson_ci(k, int(row["표본"])), "basis": "수급 과열 점수",
-                              "up_rate": float(row["상승"])}
-    # 헤드라인: 상승 확률(기관 20일 순매수 우위 여부)
-    inst_s = f["inst_slope"].to_numpy()
-    ok_s = ~np.isnan(inst_s)
-    if ok_s[-1]:
-        state = inst_s > 0
-        now_state = bool(state[-1])
-        m = (state == now_state) & ok_s & known
-        n_s = int(m.sum())
-        out["headline_up"] = {"rate": float(y_up[m].mean()), "n": n_s, "ci": wilson_ci(y_up[m].sum(), n_s),
-                              "state": "순매수 우위" if now_state else "순매도 우위", "basis": "기관 20일 기울기",
-                              "dn_rate": float(y_dn[m].mean())}
-
-    # 괴리율 × 수급 과열 점수 3x3
-    d_p, f_p = pct["dev"], pct["flow_heat"]
-    okg = ~np.isnan(d_p) & ~np.isnan(f_p) & known
-    tri = lambda a: np.clip(np.floor(a * 3), 0, 2)
-    Dt, Ft = tri(d_p), tri(f_p)
-    grid_rate = np.full((3, 3), np.nan)
-    grid_n = np.zeros((3, 3), dtype=int)
-    for i in range(3):
-        for j in range(3):
-            m = okg & (Dt == i) & (Ft == j)
-            grid_n[i, j] = int(m.sum())
-            if m.sum() >= 30:
-                grid_rate[i, j] = y_dn[m].mean()
-    cur = (None, None)
-    if not np.isnan(d_p[-1]) and not np.isnan(f_p[-1]):
-        cur = (int(tri(d_p)[-1]), int(tri(f_p)[-1]))
-    out["grid"] = {"rate": grid_rate, "n": grid_n, "current": cur}
+    vol = price.pct_change().rolling(20).std().to_numpy()
+    b = _bucket(pit_percentile(vol))
+    if not np.isnan(b[-1]):
+        m, low = (b == b[-1]) & known, (b == 1) & known
+        if m.sum():
+            out["vol"] = {"raw": float(vol[-1]), "bucket": int(b[-1]), "n": int(m.sum()),
+                          **{k: float(v[m].mean()) for k, v in y.items()},
+                          "low_big": float(y["big"][low].mean()) if low.sum() else None}
     out["ok"] = True
     return out
 
@@ -690,109 +414,18 @@ def risk_rules_report(hist: pd.DataFrame, sox: pd.DataFrame | None, start="2006-
         rules.append(row)
     out.update({"ok": True, "asof": h["날짜"].iloc[-1], "rules": rules, "bh_all": bh_all, "bh_ten": bh_10,
                 "info": {k: (float(v[-1]) if len(v) and not np.isnan(v[-1]) else None) for k, v in rw["info"].items()},
-                "weights": rw["weights"]})
+                "weights": rw["weights"], "dates": h["날짜"]})
     return out
 
 
-def deviation_robustness(hist: pd.DataFrame, ma_window: int = 80, horizon: int = 10, thr: float = 0.07) -> pd.DataFrame:
-    """옛 괴리율 그래프(8구간, 구간 경계는 그 기간 안의 분포)를 분석 기간·시대별로 다시 그려 정비례가 어디서 성립하는지 본다.
-
-    순위상관 = 8개 구간을 괴리율 경계 순으로 놓고 하락 확률과의 스피어만 상관(+1 = 완전 정비례).
-    독립사건 = 상위 5% 구간이 며칠 간격으로 몇 번 나뉘어 나타났는지(표본 수가 아니라 이 숫자가 실제 근거의 수).
-    """
-    from scipy.stats import spearmanr
-    h = hist.sort_values("날짜").reset_index(drop=True)
-    price = h["종가"].astype(float)
-    dev = (price / price.rolling(ma_window).mean() - 1).to_numpy()
-    dd, _, _ = forward_stats(price, horizon)
-    down = np.where(np.isnan(dd), np.nan, (dd <= -thr).astype(float))
-    yrs = pd.to_datetime(h["날짜"]).dt.year.to_numpy()
-    n = len(h)
-
-    def one(sel_idx):
-        v = sel_idx[~np.isnan(dev[sel_idx]) & ~np.isnan(down[sel_idx])]
-        if len(v) < 300:
-            return None
-        dv = dev[v]
-        rates, ev = [], 0
-        for q in (0.05, 0.10, 0.15, 0.20):
-            rates.append((np.quantile(dv, q), float(down[v][dv <= np.quantile(dv, q)].mean())))
-        for q in (0.20, 0.15, 0.10, 0.05):
-            c = np.quantile(dv, 1 - q)
-            m = dv >= c
-            rates.append((c, float(down[v][m].mean())))
-            if q == 0.05:
-                mask = np.zeros(n, bool); mask[v[m]] = True; ev = episodes(mask)
-        rates.sort(key=lambda t: t[0])
-        r = [t[1] for t in rates]
-        return r, float(spearmanr(np.arange(8), r)[0]), float(np.nanmean(down[v])), ev
-
-    rows = []
-    specs = [("최근 700일 (옛 탭)", np.arange(max(0, n - 700), n)), ("최근 5년", np.arange(max(0, n - 1260), n)),
-             ("최근 7년", np.arange(max(0, n - 1760), n)), ("최근 10년", np.arange(max(0, n - 2520), n)),
-             ("최근 15년", np.arange(max(0, n - 3780), n)), ("전체", np.arange(n))]
-    for a, b in ((2005, 2010), (2011, 2015), (2016, 2020), (2021, 2026)):
-        specs.append((f"{a}~{b}", np.flatnonzero((yrs >= a) & (yrs <= b))))
-    for label, idx in specs:
-        res = one(idx)
-        if res is None:
-            continue
-        r, rho, base, ev = res
-        d0 = pd.Timestamp(h["날짜"].iloc[idx[0]]).date()
-        rows.append({"기간": label, "시작": d0, "기저 하락": base, "하위5%": r[0], "하위10%": r[1], "하위15%": r[2], "하위20%": r[3],
-                     "상위20%": r[4], "상위15%": r[5], "상위10%": r[6], "상위5%": r[7], "순위상관": rho, "상위5% 독립사건": ev})
-    return pd.DataFrame(rows)
-
-
-# ── 투자자별 보유 비율(추정) ───────────────────────────────────────────────────
-# 2026-11-09 검증(CONTEXT.md §5): 이 값은 수급의 '수준'을 보여줄 뿐, 이후 수익(저평가/고평가)을
-# 예측하지 못했다(사전 등록 7지표 가족 p=0.21, 국내 대형주 22종목 재현 안 됨). 화면에는 참고용으로만 쓴다.
-HOLDING_SHARES_RELIABLE_FROM = "2013-01-01"   # 그 전엔 상장주식수 변화가 커서 복원 수준이 틀어진다
-
-
-def reconstruct_foreign_holding(hist: pd.DataFrame, shares: float, ratio_by_date: dict, scale: float = 1.0) -> pd.Series:
-    """외국인 보유율(%) 일별 시계열을 복원한다. index=날짜(datetime), 값=%.
-
-    보유 **수량**을 먼저 이어 붙이고(상장주식수와 무관) 그 뒤에 그날의 상장주식수로 나눈다.
-    기준점: KIS 일별 시세가 준 날짜별 보유율 중 장기 이력(hist)과 겹치는 날짜 가운데 **끝에서 두 번째**
-    (가장 최근 날은 장중 값일 수 있어 피한다). 그 날의 보유수량 = 보유율 × 현재 상장주식수이고, 다른 날은
-    일별 외국인 순매수(주)의 누적 차이로 앞뒤로 잇는다.
-
-    상장주식수는 바뀐다(소각·증자). 2026-11-17에 730.5M → 706.8M(-3.2%)로 줄자 KIS 보유율이 하루 만에
-    47.85% → 49.39%로 뛰었는데, 주식수를 일정하다고 보고 나눴더니 과거 전체가 약 1.5%p 높게 그려졌다.
-    그래서 KIS 날짜별 보유율로 그날의 상장주식수를 역산(보유수량 ÷ 보유율)해, 현재 주식수와 1% 넘게 다른 날들을
-    '변경 전'으로 보고 그 이전 구간은 그때의 주식수로 나눈다. 한계: 이 창(최근 30일) 밖의 옛 변경은 알 수 없고,
-    변경이 바로 어제·오늘 일어났으면 다음 날까지 한 번 틀릴 수 있다.
-    검증: 2026-11-18 최근 16거래일 KIS 실제 보유율과 비교(주식수 변경 전후 모두).
-    """
-    if hist is None or hist.empty or not shares or not ratio_by_date or "외국인" not in hist.columns:
-        return pd.Series(dtype=float)
-    h = hist[["날짜", "외국인"]].dropna().copy()
-    h["날짜"] = pd.to_datetime(h["날짜"])
-    h = h.sort_values("날짜").drop_duplicates("날짜", keep="last").reset_index(drop=True)
-    have = set(h["날짜"])
-    common = sorted(d for d in ratio_by_date if pd.Timestamp(d) in have)
-    if len(common) < 2:
-        return pd.Series(dtype=float)
-    anchor_day = pd.Timestamp(common[-2])
-    anchor_hold = ratio_by_date[common[-2]] * scale / 100 * shares
-    cum = h["외국인"].astype(float).cumsum()
-    a = int(h.index[h["날짜"] == anchor_day][0])
-    hold = pd.Series((anchor_hold + (cum - cum.iloc[a])).to_numpy(), index=h["날짜"])
-
-    shares_t = pd.Series(float(shares), index=h["날짜"])
-    kis = pd.Series({pd.Timestamp(d): ratio_by_date[d] * scale / 100 for d in common})
-    implied = hold.reindex(kis.index) / kis                      # KIS가 준 날짜별 보유율로 역산한 그날의 상장주식수
-    before = implied[(implied / shares - 1).abs() > 0.01]        # 현재 주식수와 다르면 변경 전 날
-    if len(before):
-        shares_t[shares_t.index <= before.index.max()] = float(before.median())
-    return (hold / shares_t * 100).rename(None)
+# ── 투자자별 순매수가 주식수에서 차지하는 몫 ─────────────────────────────────────
+SHARES_STABLE_FROM = "2013-01-01"   # 그 전엔 상장주식수가 크게 달라 지금 주식수로 나눈 값을 비교할 수 없다
 
 
 def net_buy_share_change(hist: pd.DataFrame, shares: float, windows=(60, 250)) -> pd.DataFrame:
     """투자자별 순매수 누적이 상장주식수의 몇 %p인지(보유 비율 '변화'의 추정).
 
-    행=투자자(외국인·기관·개인), 열=window별 최근 값과 HOLDING_SHARES_RELIABLE_FROM 이후 분포에서의 백분위.
+    행=투자자(외국인·기관·개인), 열=window별 최근 값과 SHARES_STABLE_FROM 이후 분포에서의 백분위.
     기관·개인은 일별 보유 비율이 공개되지 않아 이 변화량만 알 수 있다(수준은 모른다).
     """
     h = hist.copy()
@@ -806,7 +439,7 @@ def net_buy_share_change(hist: pd.DataFrame, shares: float, windows=(60, 250)) -
         nb = h[who].astype(float)
         for w in windows:
             chg = nb.rolling(w).sum() / shares * 100
-            ref = chg[(h["날짜"] >= HOLDING_SHARES_RELIABLE_FROM)].dropna()
+            ref = chg[(h["날짜"] >= SHARES_STABLE_FROM)].dropna()
             cur = chg.iloc[-1]
             row[f"{w}일 변화(%p)"] = float(cur) if pd.notna(cur) else np.nan
             row[f"{w}일 백분위"] = float((ref < cur).mean()) if len(ref) >= 500 and pd.notna(cur) else np.nan

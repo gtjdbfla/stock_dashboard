@@ -1594,47 +1594,17 @@ def fetch_foreign_desk(ticker: str) -> dict:
     return {"매도": sell, "매수": buy, "순매수": net, "기준": stamp}
 
 
-def fetch_holding_anchor(ticker: str) -> dict:
-    """외국인 보유율 장기 복원의 기준점: 상장주식수, 날짜별 보유율(KIS 일별 시세 최근 30일), 소진율→보유율 보정.
-
-    일별 보유율을 주는 곳은 외국인뿐이고 그것도 최근 30일(KIS)·60일(네이버)이다. 긴 이력은 이 기준점에
-    21년치 일별 외국인 순매수를 더하고 빼서 복원한다(signal_lab.reconstruct_foreign_holding).
-    `hts_frgn_ehrt`는 취득한도 대비 소진율이라 한도가 100%가 아닌 종목은 보유율과 다르다 — 현재 보유수량
-    (frgn_hldn_qty / lstn_stcn)과 오늘 소진율의 비를 scale로 돌려줘 맞춘다(한도 100%면 1.0).
-    """
+def fetch_listed_shares(ticker: str) -> float | None:
+    """상장주식수(KIS 현재가 조회의 lstn_stcn)."""
     token = _kis_get_token()
     if not token:
-        return {}
-
-    def get(path: str, tr_id: str, params: dict) -> dict:
-        headers = {
-            "Content-Type": "application/json; charset=utf-8", "authorization": f"Bearer {token}",
-            "appkey": KIS_APP_KEY, "appsecret": KIS_APP_SECRET, "tr_id": tr_id,
-        }
-        r = requests.get(f"{KIS_BASE_URL}/uapi/domestic-stock/v1/quotations/{path}",
-                         headers=headers, params=params, timeout=10)
-        r.raise_for_status()
-        body = r.json()
-        return body if body.get("rt_cd") == "0" else {}
-
-    base = {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": ticker}
-    now = (get("inquire-price", "FHKST01010100", base).get("output") or {})
-    daily = (get("inquire-daily-price", "FHKST01010400",
-                 {**base, "FID_PERIOD_DIV_CODE": "D", "FID_ORG_ADJ_PRC": "1"}).get("output") or [])
-    shares, hold_now = _to_number(now.get("lstn_stcn")), _to_number(now.get("frgn_hldn_qty"))
-    ehrt_today = _to_number(now.get("hts_frgn_ehrt"))
-    if not shares or not daily:
-        return {}
-    ratio_by_date = {}
-    for row in daily:
-        v = _to_number(row.get("hts_frgn_ehrt"))
-        d = str(row.get("stck_bsop_date") or "")
-        if v is not None and len(d) == 8:
-            ratio_by_date[dt.datetime.strptime(d, "%Y%m%d").date()] = v
-    scale = 1.0
-    if hold_now and ehrt_today:
-        scale = (hold_now / shares * 100) / ehrt_today
-    return {"shares": shares, "ratio_by_date": ratio_by_date, "scale": scale}
+        return None
+    r = requests.get(f"{KIS_BASE_URL}/uapi/domestic-stock/v1/quotations/inquire-price", timeout=10,
+                     params={"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": ticker},
+                     headers={"Content-Type": "application/json; charset=utf-8", "authorization": f"Bearer {token}",
+                              "appkey": KIS_APP_KEY, "appsecret": KIS_APP_SECRET, "tr_id": "FHKST01010100"})
+    r.raise_for_status()
+    return _to_number((r.json().get("output") or {}).get("lstn_stcn"))
 
 
 _US_DAILY_CACHE: dict = {}
@@ -3456,105 +3426,46 @@ def build_price_context(ticker: str) -> dict:
 # 여기서는 탭과 무관하게 데이터만으로 만든다.
 
 OVERHEAT_DEFAULT_MA_WINDOW = 80
-# 괴리율 구간 분석의 옛 그래프 조건(80일선·15일·10%). 수급 지표의 '지금 상황'은 signal_lab.HORIZON/THRESHOLD(10일·7%)를 따로 쓴다.
-OVERHEAT_DEFAULT_HORIZON = 15
-OVERHEAT_DEFAULT_THRESHOLD = 0.10
-OVERHEAT_QUANTILES = [0.20, 0.15, 0.10, 0.05]
 
 
-def overheat_summary_text(hist: pd.DataFrame, ma: int, horizon: int, threshold: float,
-                          ticker: str | None = None) -> str:
-    """가격 과열도 백테스트 요약문. 화면 탭과 AI 재료가 같은 문장을 쓴다(조건만 호출자가 정한다).
+def overheat_summary_text(hist: pd.DataFrame, ticker: str | None = None) -> str:
+    """가격 과열도 탭 요약문. 화면과 AI 재료가 같은 계산(signal_lab.situation_report·risk_rules_report)을 쓴다.
 
-    점-시점 분위(그날까지의 과거 분포로만 구간 판정)와 순열검정 p값을 쓴다. 2026-10-16 10년·21년
-    재검증 결과: 과열(상위) 구간은 하락 확률만이 아니라 상승 확률과 이후 평균수익도 같이 높았고
-    (변동폭 확대), 점-시점으로 보면 하락 확률 차이도 유의하지 않았다. 그래서 '과열이 심할수록 하락
-    확률이 높아짐'이라고 쓰지 않는다.
+    2026-12-23 재검증에서 남긴 것만 넣는다: 기관 20일 수급(최근 10년), 변동성, 괴리율 숫자, 규칙 C2·P6.
+    괴리율 구간별 확률은 점-시점으로 보면 평소와 차이가 없어 뺐다 — '과열이면 하락'으로 읽히지 않게 한다.
     """
-    if len(hist) < 330:
+    hist = signal_lab.drop_incomplete_last_row(hist)
+    sit = signal_lab.situation_report(hist.tail(2520), ma_window=OVERHEAT_DEFAULT_MA_WINDOW)
+    if not sit.get("ok"):
         return "가격 과열도 백테스트 미실행 (과거 데이터 부족)"
-    situation = ""
-    try:
-        sh, sthr = signal_lab.HORIZON, signal_lab.THRESHOLD
-        sit = signal_lab.situation_report(signal_lab.drop_incomplete_last_row(hist).tail(2520), ma_window=ma, horizon=sh, thr=sthr)
-        if sit.get("ok"):
-            hu = sit.get("headline_up")
-            parts_s = []
-            if hu:
-                lo, hi = hu["ci"]
-                parts_s.append(f"{hu['basis']} {hu['state']} → {sh}거래일 내 +{sthr:.0%} 상승 확률 {hu['rate']:.1%}"
-                               f"(전체 평균 {sit['base']['up']:.1%}, 표본 {hu['n']:,}일, 95% {lo:.0%}~{hi:.0%})")
-            vol_ind = next((d for d in sit["indicators"] if d["key"] == "vol"), None)
-            if vol_ind and vol_ind["bucket"]:
-                row = vol_ind["table"][vol_ind["table"]["분위"] == vol_ind["bucket"]].iloc[0]
-                parts_s.append(f"변동성 {vol_ind['bucket']}/5분위 → 하락·상승 모두 커지는 구간(이 구간의 -{sthr:.0%} 하락 {row['하락']:.0%} / +{sthr:.0%} 상승 {row['상승']:.0%}, "
-                               "방향 없음)")
-            situation = (f"[지금 상황 — {sit['asof']:%Y-%m-%d} 확정 기준, 점-시점 분위] " + "; ".join(parts_s)
-                         + ". 수급 과열 점수로 본 하락 확률은 매도 근거로 약해(신호 후 평균 수익이 오히려 양수, p=0.19) 쓰지 않는다. ")
-    except Exception:
-        situation = ""
-    rules_txt = ""
-    if ticker == DEFAULT_TICKER:
+    hz, thr, base = sit["horizon"], sit["thr"], sit["base"]
+    own = ticker == DEFAULT_TICKER
+    parts = []
+    inst, vol = sit.get("inst"), sit.get("vol")
+    if inst and own:
+        lo, hi = inst["ci"]
+        parts.append(f"기관 20일 {inst['state']} → {hz}거래일 내 +{thr:.0%} 상승 확률 {inst['up']:.1%}"
+                     f"(평균 {base['up']:.1%}, 표본 {inst['n']:,}일, 95% {lo:.0%}~{hi:.0%}; 최근 10년에만 뚜렷한 경향)")
+    if vol:
+        parts.append(f"변동성 {vol['bucket']}/5분위 → {hz}거래일 내 ±{thr:.0%} 이상 움직일 확률 {vol['big']:.0%}"
+                     f"(평균 {base['big']:.0%}; 방향이 아니라 움직임의 크기)")
+    parts.append(f"80일선 괴리율 {sit['dev']:+.1%}(가격 위치일 뿐, 하락·상승 방향 예측력은 확인되지 않음)")
+    text = f"[가격 과열도 — {sit['asof']:%Y-%m-%d} 확정 기준, 최근 10년] " + "; ".join(parts) + ". "
+    if own:
         try:
-            sox = fetch_us_daily("%5ESOX")
-            rr = signal_lab.risk_rules_report(signal_lab.drop_incomplete_last_row(hist), sox)
-            if rr.get("ok"):
-                st_ = []
-                for r in rr["rules"]:
-                    w = r["weight_now"]
-                    st_.append(f"{r['key']} {r['name']}: " + ("N/A" if w is None else ("보유" if w >= 0.999 else ("현금" if w <= 0.001 else f"비중 {w:.0%}"))))
-                rules_txt = ("[낙폭 관리 규칙 현재 상태 — SK하이닉스 한정, 다른 종목에서는 재현되지 않았고 전향 검증 중] "
-                             + "; ".join(st_) + ". 과거 21년 샤프 0.65~0.93(보유 0.62), 최대 낙폭 -34%~-64%(보유 -85%). "
-                             "수익을 늘리는 신호가 아니라 낙폭을 줄이는 위험 관리 참고이며 단독 근거로 쓰지 마라. ")
+            rr = signal_lab.risk_rules_report(hist, fetch_us_daily("%5ESOX"))
         except Exception:
-            rules_txt = ""
-    situation = situation + rules_txt
-    hist = hist.tail(2520)                 # 화면 기본과 같은 최근 10년
-    kw = dict(drawdown_threshold=threshold, point_in_time=False)
-    high = {q: signal_lab.run_overheat_pit(hist, "종가", ma, horizon, quantile=q, side="high", **kw) for q in OVERHEAT_QUANTILES}
-    low = {q: signal_lab.run_overheat_pit(hist, "종가", ma, horizon, quantile=q, side="low", **kw) for q in OVERHEAT_QUANTILES}
-    result = high[OVERHEAT_QUANTILES[0]]
-    if result["n"] < 30:
-        return "가격 과열도 백테스트 미실행 (표본 부족)"
-
-    deviation = result["current_deviation"]
-    label = "평상시"
-    for q in sorted(OVERHEAT_QUANTILES):
-        cutoff = high[q]["hi_cutoff"]
-        if cutoff is not None and deviation is not None and deviation >= cutoff:
-            label = f"상위 {q:.0%} 구간(과열)"
-            break
-    else:
-        for q in sorted(OVERHEAT_QUANTILES):
-            cutoff = low[q]["hi_cutoff"]
-            if cutoff is not None and deviation is not None and deviation <= cutoff:
-                label = f"하위 {q:.0%} 구간(침체)"
-                break
-
-    def part(tag, r):
-        if r["hi_rate"] is None:
-            return f"{tag}: N/A"
-        p = "" if r["p_value"] is None else f", 하락 p={r['p_value']:.2f}"
-        return (f"{tag}: 하락 {r['hi_rate']:.0%}·상승 {r['hi_up_rate']:.0%}·"
-                f"이후 {horizon}일 평균수익 {r['hi_ret']:+.1%}·독립 사건 {r['hi_events']}번{p}")
-
-    parts = [part(f"하위 {q:.0%}", low[q]) for q in sorted(OVERHEAT_QUANTILES)]
-    parts += [part(f"상위 {q:.0%}", high[q]) for q in sorted(OVERHEAT_QUANTILES, reverse=True)]
-    return (
-        situation
-        + f"가격 과열도 백테스트({ma}일선 괴리율, 최근 10년 표본 {result['n']}일, 구간 경계는 그 기간 전체 분포로 정함): "
-        f"전체 기준 {horizon}거래일 내 {threshold:.0%} 이상 하락 확률 {result['base_rate']:.1%}, "
-        f"상승 확률 {result['base_up_rate']:.1%}. 구간별 — {'; '.join(parts)}. "
-        + ("해석(SK하이닉스): 최근 10년에서는 괴리율이 클수록 하락 확률이 늘고 낮을수록 줄어드는 정비례를 보였다. 그러나 독립 사건이 "
-           "적고(상위 5%는 9번), 구간 경계를 그 기간 전체 분포로 정해 낙관적이며(점-시점 경계로 보면 상위 구간 효과가 거의 사라짐), "
-           "2005~2015년에는 반대였고(2008년 위기 때 괴리율이 낮을수록 더 크게 하락), 과열 구간은 상승 확률·이후 평균수익도 높아 "
-           "매도 신호가 아니다. "
-           if ticker == DEFAULT_TICKER else
-           "해석: 구간별 수치를 있는 그대로 읽되 '과열이면 하락'으로 단정하지 마라(하락 확률 차이의 유의성은 p 표기). ")
-        + f"현재 상태: {label}"
-        + (f" (괴리율 {deviation:+.1%})" if deviation is not None else "")
-        + ". (통계 참고용, 매매 신호 아님)"
-    )
+            rr = {}
+        if rr.get("ok"):
+            state = lambda w: "N/A" if w is None else ("보유" if w >= 0.999 else "현금")
+            shown = [r for r in rr["rules"] if r["key"] in ("C2", "P6")]
+            text += ("[낙폭 관리 규칙 — SK하이닉스 한정, 다른 종목에서 재현되지 않았고 전향 검증 중] "
+                     + "; ".join(f"{r['key']} {r['name']}: {state(r['weight_now'])}"
+                                 + (f"(21년 샤프 {r['all']['sharpe']:.2f}, 최대 낙폭 {r['all']['mdd']:.0%})" if r["all"] else "")
+                                 for r in shown)
+                     + f". 단순 보유는 샤프 {rr['bh_all']['sharpe']:.2f}, 최대 낙폭 {rr['bh_all']['mdd']:.0%}. "
+                     "수익을 늘리는 신호가 아니라 위험 관리 참고이며 단독 근거로 쓰지 마라. ")
+    return text + "(통계 참고용, 매매 신호 아님)"
 
 
 def build_overheat_summary(ticker: str) -> str:
@@ -3564,8 +3475,7 @@ def build_overheat_summary(ticker: str) -> str:
     것이다. AI에 넘기는 재료는 기준이 매번 달라지면 안 되므로 기본값만 쓴다.
     """
     hist = fetch_long_history_live(ticker, years=25)
-    return overheat_summary_text(hist, OVERHEAT_DEFAULT_MA_WINDOW, OVERHEAT_DEFAULT_HORIZON,
-                                 OVERHEAT_DEFAULT_THRESHOLD, ticker=ticker)
+    return overheat_summary_text(hist, ticker=ticker)
 
 
 def build_dram_summary() -> str:
