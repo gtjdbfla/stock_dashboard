@@ -3061,7 +3061,7 @@ def _render_ledger_section(hist_full: pd.DataFrame) -> None:
 DEV_LOW, DEV_HIGH = -0.25, 0.30        # 드문 구간 표시선. 멈추는 바닥·천장이 아니다(CONTEXT.md §5, 2026-12-23)
 
 
-def _render_deviation_chart(hist: pd.DataFrame) -> None:
+def _render_deviation_chart(hist: pd.DataFrame, own: bool) -> None:
     """괴리율 전체 이력. 기간 버튼은 브라우저에서 처리한다(서버 왕복 없음)."""
     dev = hist["종가"] / hist["종가"].rolling(OVERHEAT_DEFAULT_MA_WINDOW).mean() - 1
     ok = dev.notna()
@@ -3095,6 +3095,19 @@ def _render_deviation_chart(hist: pd.DataFrame) -> None:
     fig.update_yaxes(range=first["yaxis.range"])
     fig.update_yaxes(tickformat="+.0%")
     st.plotly_chart(fig, width="stretch", key="chart_overheat_deviation", config=PLOTLY_CONFIG)
+    q = signal_lab.deviation_status(hist, OVERHEAT_DEFAULT_MA_WINDOW)
+    if q:
+        side, act = ("위", "매도") if q["up"] else ("아래", "매수")
+        length = (f" (±20% 넘게 간 과거 {q['past_n']}번은 보통 {q['past_median']:.0f}일, {q['past_min']}~{q['past_max']}일)"
+                  if q["past_n"] >= 3 else "")
+        st.markdown(
+            f"- **{side} 구간 {q['days']}거래일째**{length}\n"
+            f"- **{'최고' if q['up'] else '최저'} {q['peak_dev']:+.0%}({q['peak_date']:%m/%d}) 이후:** "
+            f"주가 {q['price_chg']:+.0%}, 80일선 {q['ma_chg']:+.0%}"
+            + ("" if not own else
+            f"\n- **P6 {act} 기준가: 약 {round(q['trigger'], -3):,.0f}원** — 종가가 이 값{'보다 낮아지면' if q['up'] else ' 이상이면'} "
+            f"{act}(80일선 {'-3%' if q['up'] else '+3%'}, 매일 바뀜)")
+        )
     st.caption(f"{DEV_LOW:+.0%} 이하는 이 기간의 {(y <= DEV_LOW).mean():.1%}, {DEV_HIGH:+.0%} 이상은 {(y >= DEV_HIGH).mean():.1%}인 드문 구간입니다. "
                "드물 뿐 거기서 멈추는 바닥·천장은 아닙니다 — 80일선이 움직여 괴리율이 줄기도 합니다.")
 
@@ -3144,7 +3157,7 @@ def _render_tab_overheat():
         _render_overheat_cards(sit, cur_dev, own)
         if risk.get("ok"):
             _render_overheat_rules(risk)
-        _render_deviation_chart(hist_full)
+        _render_deviation_chart(hist_full, own)
         _render_overheat_chart(hist_full, risk.get("p6_hold"))
         st.caption("SK하이닉스 과거 데이터에서 고른 참고 정보입니다. 매매 신호가 아닙니다." if own else
                    "기관 수급과 규칙은 SK하이닉스에서만 확인된 경향이라 이 종목에서는 표시하지 않습니다.")

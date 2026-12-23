@@ -352,6 +352,42 @@ def _band_state(dev: np.ndarray, b: float) -> np.ndarray:
     return s
 
 
+def deviation_status(hist: pd.DataFrame, ma_window: int = 80, band: float = 0.03, deep: float = 0.20) -> dict | None:
+    """괴리율이 지금 어떤 구간에 며칠째 있고, 무엇 때문에 움직였고, 다음 기준가가 얼마인지. 화면의 괴리율 그래프 아래 한 줄용.
+
+    구간은 P6와 같은 ±band 상태다(위 = 보유, 아래 = 현금). 극단(아래면 최저, 위면 최고) 이후 주가와 이동평균이 각각
+    얼마나 변했는지 나눠 보여준다 — 괴리율은 주가가 안 올라도 이동평균이 내려오면 줄어들기 때문이다.
+    trigger는 마지막 날 종가가 이 값이면 정확히 기준선에 닿는 가격이다(그 종가 자신도 이동평균에 들어가는 것까지 반영).
+    """
+    h = hist.sort_values("날짜").reset_index(drop=True)
+    if len(h) < ma_window + 60:
+        return None
+    price = h["종가"].astype(float).to_numpy()
+    ma = pd.Series(price).rolling(ma_window).mean().to_numpy()
+    dev = price / ma - 1
+    state = _band_state(dev, band)
+    first = ma_window - 1
+    cuts = np.flatnonzero(np.diff(state[first:])) + first + 1
+    starts = np.r_[first, cuts]
+    ends = np.r_[cuts, len(h)]                        # 끝은 포함하지 않는다
+    up = bool(state[-1])
+    pick = np.argmax if up else np.argmin
+    past = []
+    for i, j in zip(starts[1:-1], ends[1:-1]):        # 첫 구간은 시작을 모르고 마지막은 진행 중이라 뺀다
+        if bool(state[i]) == up and abs(dev[i + pick(dev[i:j])]) >= deep:
+            past.append(int(j - i))
+    i0 = int(starts[-1])
+    x = i0 + int(pick(dev[i0:]))
+    level = 1 - band if up else 1 + band
+    rest = float(price[-ma_window:-1].sum())
+    return {"up": up, "days": len(h) - i0, "since": h["날짜"].iloc[i0], "dev": float(dev[-1]),
+            "peak_dev": float(dev[x]), "peak_date": h["날짜"].iloc[x],
+            "price_chg": float(price[-1] / price[x] - 1), "ma_chg": float(ma[-1] / ma[x] - 1),
+            "past_n": len(past), "past_median": float(np.median(past)) if past else None,
+            "past_min": min(past) if past else None, "past_max": max(past) if past else None,
+            "trigger": level * rest / (ma_window - level)}
+
+
 def risk_rule_weights(h: pd.DataFrame, sox: pd.DataFrame | None) -> dict:
     """날짜별 목표 비중(0~1). 신호는 그날 종가 기준이고 체결은 다음 날 종가다."""
     h = h.sort_values("날짜").reset_index(drop=True)
