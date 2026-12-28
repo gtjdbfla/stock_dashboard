@@ -844,7 +844,7 @@ def _us_session_kst() -> dict:
         return t.astimezone(om.KST).strftime("%H:%M")
 
     return {
-        "pre": kst(4), "open": kst(9, 30), "close": kst(16), "after_end": kst(20),
+        "pre": kst(4), "open": kst(9, 30), "close": kst(16), "after_end": kst(20), "night": kst(21),
         "basis": "서머타임" if now_et.dst() else "표준시",
     }
 
@@ -852,10 +852,9 @@ def _us_session_kst() -> dict:
 def _adr_day_session_note() -> str:
     s = _us_session_kst()
     return (
-        f"**국내 증권사 '주간거래(데이장)'와 다를 수 있습니다.** 주간거래는 한국 {s['after_end']}–{s['pre']}에 "
-        "돌아가는 미국 오버나이트 세션(Blue Ocean ATS)인데, 그 체결가는 증권사 유료 시세라 "
-        "무료 공개 경로(야후·네이버)에 나오지 않습니다. 이 화면은 미국 프리장–정규장–애프터장만 "
-        "반영하므로, 한국 낮 시간에는 값이 멈춰 있는 게 맞습니다."
+        f"**한국 낮 시간의 야간 거래**: 나스닥이 2026-12-07부터 한국시간 약 {s['night']}–{s['pre']}에도 거래됩니다. "
+        "이 시간의 가격은 네이버 체결가이고, 체결이 뜸해 증권사 앱의 '주간거래' 가격과 조금 다를 수 있습니다. "
+        "분봉은 공개되지 않아 그래프에는 야간 구간이 나오지 않습니다."
     )
 
 
@@ -1548,7 +1547,7 @@ def render_current_price():
                         )
                         # 등락률이 무엇 대비인지 헷갈리지 않게 기준값을 그대로 적어준다
                         basis = (
-                            "당일 정규장 종가" if adr["session"] == "애프터장" else "직전 거래일 종가"
+                            "직전 정규장 종가" if adr["session"] in ("애프터장", "야간") else "직전 거래일 종가"
                         )
                         basis_help = (
                             f"등락률은 {basis} ${prev:,.2f} 대비입니다."
@@ -1562,8 +1561,9 @@ def render_current_price():
                             adr_label_compact = f"SKHY {adr['session']}"
                             adr_help = (
                                 f"나스닥 상장 SK하이닉스. 마지막 체결 {adr['time'] or '-'} KST "
-                                f"(환율 {adr['fx']:,.1f}원). 미국 프리장·애프터장 체결도 반영합니다.\n\n"
-                                f"{basis_help}"
+                                f"(환율 {adr['fx']:,.1f}원). 미국 프리장·애프터장·야간 체결도 반영합니다.\n\n"
+                                + (f"{_adr_day_session_note()}\n\n" if adr["session"] == "야간" else "")
+                                + f"{basis_help}"
                             )
                         else:
                             adr_label = "SKHY (미국장 마감)"
@@ -1590,7 +1590,7 @@ def render_current_price():
                                 _metric_with_help(
                                     "SKHY 본장", f"${prev:,.2f}",
                                     "SKHY의 직전 정규장(본장) 종가입니다. "
-                                    "프리장·애프터장 등락률은 이 값을 기준으로 계산합니다.\n\n"
+                                    "프리장·애프터장·야간 등락률은 이 값을 기준으로 계산합니다.\n\n"
                                     + (
                                         f"등락률은 그 전 정규장 종가 ${host_prev:,.2f} 대비입니다."
                                         if host_prev else "등락률 기준값을 구하지 못했습니다."
@@ -2036,8 +2036,11 @@ def render_intraday_chart():
                 from_naver = adr_df[adr_df["출처"] == "네이버"]
                 if not from_naver.empty:
                     yahoo_last = adr_df[(adr_df["출처"] != "네이버") & (adr_df["시각"] < from_naver["시각"].min())]["시각"].max()
+                    # 프리장 초반처럼 그날 야후 봉이 하나도 없으면 NaT다
+                    why = ("야후에 이 거래일의 앞선 분봉이 없어" if pd.isna(yahoo_last)
+                           else f"야후 분봉이 {yahoo_last:%m-%d %H:%M}(KST) 이후 비어 있어")
                     st.caption(
-                        f":orange[야후 분봉이 {yahoo_last:%m-%d %H:%M}(KST) 이후 비어 있어, 네이버 체결가 "
+                        f":orange[{why}, 네이버 체결가 "
                         f"{len(from_naver)}점을 이어 붙였습니다. 점 사이의 직선은 실제 흐름이 아닙니다.]")
     except Exception as exc:
         _note_optional_failure("장중 주가 추이", exc)
@@ -3112,6 +3115,25 @@ def _render_deviation_chart(hist: pd.DataFrame, own: bool) -> None:
                "드물 뿐 거기서 멈추는 바닥·천장은 아닙니다 — 80일선이 움직여 괴리율이 줄기도 합니다.")
 
 
+def _with_live_price(hist: pd.DataFrame) -> pd.DataFrame:
+    """오늘 종가 자리에 현재가를 넣은 이력. 네이버 일봉은 장중에 오늘 행이 없어서, 이걸 안 하면 괴리율이 전일 종가에 머문다."""
+    try:
+        cur = fetch_current_price(TICKER)
+        traded = pd.Timestamp(cur["localTradedAt"]).tz_convert(om.KST)
+        price = float(str(cur["closePrice"]).replace(",", ""))
+    except Exception:
+        return hist
+    now = dt.datetime.now(om.KST)
+    # 장 시작 전에는 응답이 전일 종가라 하루가 가짜로 늘어난다. 거래 중이거나 오늘 정규장이 끝난 뒤에만 쓴다.
+    if traded.date() != now.date() or not (cur.get("marketStatus") == "OPEN" or now.time() >= dt.time(15, 30)):
+        return hist
+    today, out = pd.Timestamp(now.date()), hist.copy()
+    if pd.Timestamp(out["날짜"].iloc[-1]).date() == now.date():
+        out.loc[out.index[-1], "종가"] = price
+        return out
+    return pd.concat([out, pd.DataFrame([{"날짜": today, "종가": price}])], ignore_index=True)
+
+
 @st.fragment
 def _render_tab_overheat():
     global overheat_summary
@@ -3145,7 +3167,8 @@ def _render_tab_overheat():
                 st.caption(":orange[SOX 시세를 받지 못해 C2 규칙은 계산하지 못했습니다.]")
             risk = _cached_risk_report(confirmed, sox)
 
-        cur_dev = float(hist_full["종가"].iloc[-1] / hist_full["종가"].rolling(OVERHEAT_DEFAULT_MA_WINDOW).mean().iloc[-1] - 1)
+        live = _with_live_price(hist_full)          # 괴리율·그래프만 장중 현재가를 쓴다. 확률·규칙은 확정 종가 기준 그대로다
+        cur_dev = float(live["종가"].iloc[-1] / live["종가"].rolling(OVERHEAT_DEFAULT_MA_WINDOW).mean().iloc[-1] - 1)
         says = []
         if own and sit.get("inst"):
             says.append(f"기관 {sit['inst']['state']}")
@@ -3157,8 +3180,8 @@ def _render_tab_overheat():
         _render_overheat_cards(sit, cur_dev, own)
         if risk.get("ok"):
             _render_overheat_rules(risk)
-        _render_deviation_chart(hist_full, own)
-        _render_overheat_chart(hist_full, risk.get("p6_hold"))
+        _render_deviation_chart(live, own)
+        _render_overheat_chart(live, risk.get("p6_hold"))
         st.caption("SK하이닉스 과거 데이터에서 고른 참고 정보입니다. 매매 신호가 아닙니다." if own else
                    "기관 수급과 규칙은 SK하이닉스에서만 확인된 경향이라 이 종목에서는 표시하지 않습니다.")
 

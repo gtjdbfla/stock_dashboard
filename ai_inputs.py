@@ -1357,6 +1357,17 @@ def fetch_adr_quote() -> dict | None:
             while nxt.weekday() >= 5:
                 nxt += dt.timedelta(days=1)
             next_open = nxt.astimezone(om.KST).strftime("%m-%d %H:%M")
+            # 2026-12-07부터 나스닥 야간 세션(대략 21:00–04:00 ET = 한국 낮)이 있다. 야후는 이 구간 봉을 주지 않아
+            # 네이버 체결가로 갈아끼운다. 등락률 기준은 직전 정규장 종가(애프터장과 같은 규칙)다.
+            pts = {p["세션"]: p for p in _fetch_adr_naver_points()}
+            night = pts.get("야간")
+            now_kst = now_et.astimezone(om.KST).replace(tzinfo=None)
+            if night and night["시각"] > last_ts and now_kst - night["시각"] < dt.timedelta(minutes=ADR_NIGHT_FRESH_MIN):
+                prev_close, prev_day_close, host_prev_close = _adr_baselines(bars, last["거래일"], "애프터장")
+                reg = pts.get("정규장")
+                if reg and reg["거래일"] == last["거래일"]:
+                    prev_close = reg["가격"]          # 공식 종가(조기 폐장일엔 야후 마지막 봉과 다르다)
+                last_price, session, last_ts, is_open = night["가격"], "야간", night["시각"], True
 
         fx = fx_f.result().json()
         fx_rate = fx["chart"]["result"][0]["meta"].get("regularMarketPrice")
@@ -3532,6 +3543,7 @@ _NEWS_WHEN_PAT = re.compile(r"^(\d+\s*(?:분|시간|일|주|개월)\s*전|\d{4}\
 load_over_market_ticks = om.load_ticks
 
 
+ADR_NIGHT_FRESH_MIN = 60   # 야간은 체결이 뜸하다. 이보다 오래된 체결이면 세션이 끝난 것으로 보고 쓰지 않는다
 ADR_STALE_MIN = 15      # 거래 시간인데 마지막 야후 봉이 이보다 오래됐으면 야후 분봉이 멈춘 것으로 본다
 
 
@@ -3565,7 +3577,8 @@ def _fetch_adr_naver_points() -> list[dict]:
         over = j.get("overMarketPriceInfo") or {}
         if over.get("overMarketStatus") == "OPEN":
             kind = str(over.get("tradingSessionType") or "")
-            point(over.get("overPrice"), over.get("localTradedAt"), "프리장" if kind.startswith("PRE") else "애프터장")
+            point(over.get("overPrice"), over.get("localTradedAt"),
+                  "프리장" if kind.startswith("PRE") else ("야간" if kind.startswith("OVERNIGHT") else "애프터장"))
     except Exception:
         return []
     return pts
@@ -3639,6 +3652,8 @@ def _fetch_adr_bars(days: int = 5) -> pd.DataFrame:
         if stale_live or need_close:
             extra = []
             for pt in _fetch_adr_naver_points():
+                if pt["세션"] == "야간":      # 다음 거래일에 속하는 점 하나라 하루치 그래프에는 넣지 않는다(시세만 fetch_adr_quote가 쓴다)
+                    continue
                 if pt["세션"] == "정규장":
                     if pt["거래일"] == day and (need_close or pt["시각"] > df["시각"].iloc[-1]):
                         extra.append(pt)
