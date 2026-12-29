@@ -451,7 +451,7 @@ def _fetch_trend_page(ticker: str, before: "pd.Timestamp | None" = None) -> pd.D
     } for r in rows if r.get("bizdate")])
     if df.empty:
         return pd.DataFrame(columns=TREND_COLUMNS)
-    return df.sort_values("날짜").reset_index(drop=True)
+    return long_history.with_regular_close(ticker, df.sort_values("날짜").reset_index(drop=True))
 
 
 def _walk_trend(ticker: str, enough) -> "list[pd.DataFrame]":
@@ -574,7 +574,7 @@ def fetch_daily_ohlcv(ticker: str, days: int) -> pd.DataFrame:
         "거래량": float(x.get("accumulatedTradingVolume") or 0),
     } for x in rows if x.get("localDate")])
     cutoff = pd.Timestamp(dt.datetime.now(om.KST).date() - dt.timedelta(days=days))
-    df = df[df["날짜"] >= cutoff].sort_values("날짜")
+    df = long_history.with_regular_close(ticker, df[df["날짜"] >= cutoff].sort_values("날짜"))
     return df.set_index("날짜")[["거래량", "종가"]]
 
 
@@ -601,7 +601,7 @@ def fetch_backtest_history(ticker: str, target_days: int = 500) -> pd.DataFrame:
     """
     cached = daily_history.load(ticker, target_days)
     if cached is not None:
-        return cached
+        return long_history.with_regular_close(ticker, cached)     # 파일에는 고치기 전에 쌓인 20시 종가가 섞여 있다
     fresh = _fetch_backtest_history_web(ticker, target_days)
     daily_history.save(ticker, fresh)
     return fresh
@@ -1264,6 +1264,13 @@ def fetch_stock_snapshot(ticker: str) -> dict:
         }
         for f in (js.get("dealTrendInfos") or [])
     ]
+    if flows:                      # 네이버 종가는 20시 시간외 가격이라 정규장 종가로 바꾼다(long_history.with_regular_close)
+        fixed = long_history.with_regular_close(ticker, pd.DataFrame(
+            {"날짜": pd.to_datetime([f["날짜"] for f in flows], format="%Y%m%d", errors="coerce"),
+             "종가": [_to_number(f["종가"]) for f in flows]}))
+        for f, close in zip(flows, fixed["종가"]):
+            if pd.notna(close):
+                f["종가"] = f"{close:,.0f}"
     return {
         "종목명": js.get("stockName"),
         "목표주가": consensus.get("priceTargetMean"),

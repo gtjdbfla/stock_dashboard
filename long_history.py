@@ -67,6 +67,38 @@ def load(ticker: str, min_days: int) -> pd.DataFrame | None:
     return df.tail(min_days).reset_index(drop=True)
 
 
+_closes_cache: dict[str, tuple[float, pd.Series]] = {}
+
+
+def with_regular_close(ticker: str, df: pd.DataFrame) -> pd.DataFrame:
+    """df의 '종가'를 정규장(15:30) 종가로 바꾼다. 파일에 없는 날(오늘 마감 전, 수집하지 않는 종목)은 그대로 둔다.
+
+    네이버 일별 종가는 시간외(NXT)까지 포함한 20시 마지막 가격이다(2026-12-29 확인: 최근 60일 평균 1.1%·최대 3.9%
+    차이). 이 파일의 KIS 값(시장구분 J)이 정규장 종가다. 거래량·수급은 네이버 쪽이 확정치라 건드리지 않는다.
+    """
+    if df.empty or "종가" not in df.columns or "날짜" not in df.columns:
+        return df
+    try:
+        stamp = os.path.getmtime(path_for(ticker))
+    except OSError:
+        return df
+    hit = _closes_cache.get(ticker)
+    if hit is None or hit[0] != stamp:
+        raw = _read(ticker)
+        if raw is None:
+            return df
+        hit = (stamp, raw.drop_duplicates("날짜", keep="last").set_index("날짜")["종가"].astype(float))
+        _closes_cache[ticker] = hit
+    regular = pd.to_datetime(df["날짜"]).map(hit[1])
+    # 한쪽만 액면분할이 반영된 순간처럼 크게 다르면 다른 기준의 값이므로 바꾸지 않는다
+    ok = regular.notna() & ((regular / df["종가"] - 1).abs() < 0.15)
+    if not ok.any():
+        return df
+    out = df.copy()
+    out["종가"] = out["종가"].astype(float).where(~ok, regular)
+    return out
+
+
 def save(ticker: str, df: pd.DataFrame) -> None:
     """받아온 줄을 기존 파일과 날짜로 합친다(새 값이 이긴다 — 마감 직후 잠정치를 확정치로 덮는다)."""
     if df is None or df.empty:
