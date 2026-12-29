@@ -159,6 +159,10 @@ def tick(now: dt.datetime, ticker: str, log=print) -> None:
     except Exception as exc:
         log(f"[장기이력] {ticker} 받기 실패: {type(exc).__name__}: {exc}")
         return
+    if not first_build and not fresh.empty and fresh["날짜"].max().date() <= have:
+        # 오늘 행이 없다 = 휴장일. KIS는 다음 거래일이 열릴 때까지 마지막 거래일 종가를 시간외 단일가로 돌려주므로
+        # (2026-12-25 실측: 1,178,000 → 1,175,000) 그 행은 버리고 마감 직후에 적은 정규장 종가를 지킨다.
+        fresh = fresh[pd.to_datetime(fresh["날짜"]).dt.date < have]
     save(ticker, fresh)
     df = _read(ticker)
     log(f"[장기이력] {ticker} {'최초 생성' if first_build else '갱신'} — "

@@ -3129,8 +3129,9 @@ def _with_live_price(hist: pd.DataFrame) -> pd.DataFrame:
         return hist
     today, out = pd.Timestamp(now.date()), hist.copy()
     if pd.Timestamp(out["날짜"].iloc[-1]).date() == now.date():
-        out.loc[out.index[-1], "종가"] = price
-        return out
+        if now.time() < dt.time(15, 30):
+            out.loc[out.index[-1], "종가"] = price
+        return out          # 마감 뒤엔 이력의 정규장 종가를 둔다 — 현재가는 16시부터 시간외 단일가로 움직인다
     return pd.concat([out, pd.DataFrame([{"날짜": today, "종가": price}])], ignore_index=True)
 
 
