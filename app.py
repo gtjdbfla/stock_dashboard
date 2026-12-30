@@ -92,6 +92,7 @@ from ai_inputs import (
     fetch_fnguide_page,
     fetch_foreign_desk,
     fetch_foreign_hold_ratio,
+    fetch_dividends,
     fetch_listed_shares,
     fetch_futures_foreign_history,
     fetch_futures_foreign_history_live,
@@ -156,6 +157,7 @@ _CACHED = {
     'fetch_fnguide_page': dict(ttl=6 * 3600, show_spinner="재무 데이터를 가져오는 중..."),
     'fetch_foreign_desk': dict(ttl=20, show_spinner=False),
     'fetch_foreign_hold_ratio': dict(ttl=600, show_spinner=False),
+    'fetch_dividends': dict(ttl=6 * 3600, show_spinner=False),
     'fetch_listed_shares': dict(ttl=6 * 3600, show_spinner=False),
     # 코스피200 선물 외국인 이력. 티커와 무관한 시장 전체 지표라 하루 한 번이면 충분하다.
     'fetch_futures_foreign_history': dict(ttl=24 * 3600, show_spinner="불러오는 중..."),
@@ -257,6 +259,7 @@ ALL_TAB_LABELS = [
     "HBM",
     "빅테크 Capex",
     "재무 데이터",
+    "배당",
     "공시",
     "애널리스트",
     "커뮤니티",
@@ -2167,6 +2170,8 @@ def _prefetch_slow_caches(ticker: str) -> None:
         jobs.append(lambda: fetch_analyst_reports(ticker, count=40))
     if shown & {"재무 데이터", "애널리스트", "AI 분석"}:
         jobs.append(lambda: fetch_stock_snapshot(ticker))
+    if "배당" in shown:
+        jobs.append(lambda: fetch_dividends(ticker))
     if "재무 데이터" in shown:
         jobs.append(lambda: fetch_fnguide_page(ticker))
 
@@ -5388,6 +5393,105 @@ def _render_saved_ai_analysis() -> None:
                     else "수집된 헤드라인 없음")
 
 
+# 아래 설명을 공시로 확인한 날. 이보다 새로운 배당·환원 공시가 나오면 화면이 "설명보다 새 공시"라고 알린다.
+DIVIDEND_NOTES_AS_OF = dt.date(2026, 12, 30)
+DIVIDEND_TAX = 0.154
+_DIVIDEND_NEWS = re.compile(r"배당|주주환원|기업가치|자기주식 취득|소각")
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _dividend_disclosures(ticker: str) -> pd.DataFrame:
+    df = disclosure.fetch_list(ticker, count=100)
+    return df[df["제목"].str.contains(_DIVIDEND_NEWS) & ~df["제목"].str.contains("배당락")].reset_index(drop=True)
+
+
+@st.fragment
+def _render_tab_dividend():
+    _subheader_with_help(
+        "배당",
+        "배당 내역은 예탁결제원 자료(한국투자증권 제공)로 자동 갱신됩니다. 세금은 배당소득세 15.4%만 뺀 값입니다.\n\n"
+        f"'앞으로의 배당'과 '기본 방침'은 {DIVIDEND_NOTES_AS_OF:%Y-%m-%d}에 회사 공시를 읽고 정리한 글이라 자동으로 바뀌지 않습니다. "
+        "그 뒤에 새 공시가 나오면 화면에 알림이 뜹니다.",
+        key="dividend",
+    )
+    try:
+        div = fetch_dividends(TICKER)
+    except Exception as exc:
+        div = pd.DataFrame()
+        st.caption(f":orange[배당 내역을 받지 못했습니다 ({type(exc).__name__}).]")
+    today = pd.Timestamp(dt.datetime.now(om.KST).date())
+    year_sum = 0.0
+    if not div.empty:
+        last = div.iloc[0]
+        year_sum = float(div.loc[div["지급일"] > today - pd.DateOffset(years=1), "주당배당금"].sum())
+        try:
+            price = float(str(fetch_current_price(TICKER)["closePrice"]).replace(",", ""))
+        except Exception:
+            price = None
+        paid = pd.notna(last["지급일"]) and last["지급일"] <= today
+        c1, c2 = st.columns(2)
+        c1.metric(f"최근 배당 ({last['구분']}, 주당)", f"{last['주당배당금']:,.0f}원",
+                  delta=(f"{last['지급일']:%Y-%m-%d} 지급" + ("" if paid else " 예정")) if pd.notna(last["지급일"])
+                  else f"기준일 {last['기준일']:%Y-%m-%d}", delta_color="off")
+        c2.metric("최근 1년 합계 (주당)", f"{year_sum:,.0f}원",
+                  delta=f"현재가의 {year_sum / price:.2%}" if price else None, delta_color="off")
+
+        shares = st.number_input("보유 주식 수로 계산해 보기", min_value=0, value=10, step=1, key="dividend_shares")
+        gross = shares * float(last["주당배당금"])
+        text = f"최근 배당: 세전 {gross:,.0f}원 → **세후 약 {gross * (1 - DIVIDEND_TAX):,.0f}원**"
+        if shares * year_sum > 20_000_000:
+            text += "  \n최근 1년 배당만으로 2천만원을 넘어 금융소득종합과세 대상일 수 있습니다."
+        st.markdown(text)
+
+    try:
+        news = _dividend_disclosures(TICKER)
+    except Exception:
+        news = pd.DataFrame(columns=["일시", "제목"])
+    if TICKER == DEFAULT_TICKER:
+        newer = news[news["일시"].str[:10] > DIVIDEND_NOTES_AS_OF.isoformat()]
+        if not newer.empty:
+            st.warning("아래 설명보다 **새로운 공시**가 있습니다. 이쪽이 최신입니다.\n\n"
+                       + "\n".join(f"- {r['일시'][:10]} {r['제목']}" for _, r in newer.head(5).iterrows()))
+        settled = div[(div["구분"] == "결산") & (div["기준일"] >= "2027-01-01")] if not div.empty else div
+        st.markdown("#### 앞으로의 배당")
+        if settled.empty:
+            st.markdown(
+                "**다음은 2026년 결산배당입니다.** 지급 계획은 공시됐지만 금액과 기준일은 아직 정해지지 않았습니다.\n"
+                "- **기준일:** 12월 31일이 **아닙니다**(그날은 주주총회용). 2027년 이사회가 정해 공시합니다. "
+                "지난 두 해는 모두 2월 28일이었고, 4월 하순에 지급됐습니다.\n"
+                "- **금액:** 회사가 예고한 2026년 현금배당은 30조원 이상이고 1–3분기에 약 14.6조원을 썼습니다. "
+                "남은 금액을 주식 수로 나누면 **최소 주당 2만원대**입니다(직접 계산한 추정값이며 회사가 밝힌 금액이 아닙니다).\n"
+                "- **구성:** 키옥시아 투자 수익 특별배당의 나머지가 포함됩니다."
+            )
+        else:
+            r = settled.iloc[0]
+            st.markdown(f"**2026년 결산배당이 정해졌습니다: 주당 {r['주당배당금']:,.0f}원**, 기준일 {r['기준일']:%Y-%m-%d}"
+                        + (f", 지급일 {r['지급일']:%Y-%m-%d}." if pd.notna(r["지급일"]) else "."))
+        st.markdown(
+            "#### 기본 방침 (2025–2027년)\n"
+            "- **환원 규모:** 3년간 잉여현금흐름(벌어서 투자하고 남은 현금)의 50% 이상을 배당과 자사주 소각으로 돌려줍니다.\n"
+            "- **2026년 계획:** 약 100조원. 자사주 매입·소각이 60조원 이상으로 배당보다 큽니다.\n"
+            "- **고정배당:** 분기 375원(연 1,500원) 수준입니다. 그 이상은 실적에 따라 이사회가 정합니다.\n\n"
+            "#### 주의할 점\n"
+            "- 2026년 3분기 2만원은 **실적 배당 1만원 + 키옥시아 특별배당 1만원**입니다. 특별배당은 일회성이고, "
+            "실적 배당 1만원이 매 분기 이어진다고 회사가 밝힌 적은 없습니다.\n"
+            "- 배당 재원은 현금흐름이라 메모리 가격이 꺾이면 줄어들 수 있습니다."
+        )
+        st.caption(f"회사 공시 기준 정리: {DIVIDEND_NOTES_AS_OF:%Y-%m-%d}")
+
+    if not div.empty:
+        st.markdown("#### 배당 내역")
+        show = div.head(12)
+        st.dataframe(pd.DataFrame({
+            "기준일": show["기준일"].dt.strftime("%Y-%m-%d"), "구분": show["구분"],
+            "주당": show["주당배당금"].map(lambda v: f"{v:,.0f}원"),
+            "지급일": show["지급일"].dt.strftime("%Y-%m-%d").fillna("미정"),
+        }), hide_index=True, width="stretch")
+    if not news.empty:
+        with st.expander("배당·주주환원 관련 공시"):
+            st.dataframe(news[["일시", "제목"]].head(15), hide_index=True, width="stretch")
+
+
 _TAB_RENDERERS = {
     "매매 신호": _render_tab_signal,
     "수급 현황": _render_tab_supply,
@@ -5400,6 +5504,7 @@ _TAB_RENDERERS = {
     "HBM": _render_tab_hbm,
     "빅테크 Capex": _render_tab_capex,
     "재무 데이터": _render_tab_financials,
+    "배당": _render_tab_dividend,
     "공시": _render_tab_disclosure,
     "애널리스트": _render_tab_analyst,
     "커뮤니티": _render_tab_community,

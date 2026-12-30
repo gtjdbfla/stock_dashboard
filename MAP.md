@@ -95,6 +95,7 @@ streamlit을 import하지 않는다. 그래서 수집기가 화면 없이 그대
 | HBM | `_render_tab_hbm` (`grep -n '^def _render_tab_hbm' app.py`) — 파일만 읽는다. 데이터는 `hbm.py`가 수집기에서 채운다 |
 | 빅테크 Capex | `_render_tab_capex` 3730 |
 | 재무 데이터 | `_render_tab_financials` 3899 (재무 요약 `_render_financial_digest` 3852) |
+| 배당 | `_render_tab_dividend` |
 | 공시 | `_render_tab_disclosure` 4130 |
 | 애널리스트 | `_render_tab_analyst` 4202 (증권사별 목표주가 `_render_broker_targets` 4023) |
 | 커뮤니티 | `_render_tab_community` 4275 |

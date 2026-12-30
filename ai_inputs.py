@@ -1612,6 +1612,31 @@ def fetch_foreign_desk(ticker: str) -> dict:
     return {"매도": sell, "매수": buy, "순매수": net, "기준": stamp}
 
 
+def fetch_dividends(ticker: str) -> pd.DataFrame:
+    """예탁결제원 배당 내역(KIS 'ksdinfo/dividend'). 열: 기준일·구분·주당배당금·지급일, 최신이 위.
+
+    12월 31일 '결산' 행은 주주총회용 기준일이라 금액이 0이다(2025년부터 결산배당 기준일은 이듬해 2월 말로 따로 잡힌다).
+    금액이 0인 행은 뺀다 — 아직 정해지지 않은 배당과 구분이 안 돼 '배당 0원'으로 읽히기 때문이다.
+    """
+    cols = ["기준일", "구분", "주당배당금", "지급일"]
+    token = _kis_get_token()
+    if not token:
+        return pd.DataFrame(columns=cols)
+    today = dt.datetime.now(om.KST).date()
+    r = requests.get(f"{KIS_BASE_URL}/uapi/domestic-stock/v1/ksdinfo/dividend", timeout=10,
+                     params={"CTS": "", "GB1": "0", "F_DT": "20190101", "T_DT": (today + dt.timedelta(days=365)).strftime("%Y%m%d"),
+                             "SHT_CD": ticker, "HIGH_GB": ""},
+                     headers={"Content-Type": "application/json; charset=utf-8", "authorization": f"Bearer {token}",
+                              "appkey": KIS_APP_KEY, "appsecret": KIS_APP_SECRET, "tr_id": "HHKDB669102C0", "custtype": "P"})
+    r.raise_for_status()
+    rows = [{"기준일": pd.to_datetime(x.get("record_date"), format="%Y%m%d", errors="coerce"), "구분": x.get("divi_kind") or "",
+             "주당배당금": _to_number(x.get("per_sto_divi_amt")) or 0.0,
+             "지급일": pd.to_datetime(x.get("divi_pay_dt") or None, format="%Y/%m/%d", errors="coerce")}
+            for x in (r.json().get("output1") or []) if x.get("stk_kind") == "보통"]
+    df = pd.DataFrame(rows, columns=cols)
+    return df[df["주당배당금"] > 0].sort_values("기준일", ascending=False).reset_index(drop=True)
+
+
 def fetch_listed_shares(ticker: str) -> float | None:
     """상장주식수(KIS 현재가 조회의 lstn_stcn)."""
     token = _kis_get_token()
